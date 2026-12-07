@@ -29,9 +29,19 @@ INTENTS = [
 ]
 
 
+PACK_SIZES = {"100", "150", "200", "250", "340", "500"}  # catalogue pack sizes (ml / g)
+RANGE_RX = (r"\b\d{1,3}\s*(-|–|to|se|से|ya|या|or)\s*\d{1,3}\b"            # "15-20", "15 se 20"
+            r"|\b\d{3,4}\b(?!\s*(rs|rupe|rupa|₹|रुप|ml|g\b|gm|kg|litre|liter|लीटर|ग्राम))")  # "1520"
+
+
 def detect(text: str) -> list[tuple[str, str]]:
     t = text.lower()
     hits = [(name, hint) for name, rx, hint in INTENTS if re.search(rx, t)]
+    ranges = [m.group(0) for m in re.finditer(RANGE_RX, t)]
+    if any(r.strip() not in PACK_SIZES for r in ranges):
+        hits.append(("QTY_RANGE", "The quantity looks like a RANGE or two numbers merged by speech "
+                     "recognition (e.g. '1520' is probably '15-20', not rupees). Do not pick one: ask "
+                     "which exact number of pieces they want, e.g. '15 या 20 piece?'."))
     letters = [c for c in text if c.isalpha()]
     eng = set(re.findall(r"\b(please|can|could|what|which|yes|that's|thats|you|your|english|want|need|"
                          r"continue|also|add|how|much|send|the order|confirm|okay|thank)\b", t))

@@ -56,7 +56,7 @@ def stt(audio: bytes, filename: str = "speech.webm", language: str | None = None
     r = _groq.audio.transcriptions.create(
         file=(filename, audio), model="whisper-large-v3-turbo", temperature=0,
         prompt="Kirana order call: Parachute, Saffola Gold, Saffola Oats, Livon, Set Wet, Nihar, "
-               "piece, ml, litre, order, haan, nahi, bas itna hi.", **kw)
+               "piece, ml, litre, order, haan, nahi, bas itna hi. 15-20 piece, 10 piece.", **kw)
     return (r.text or "").strip()
 
 

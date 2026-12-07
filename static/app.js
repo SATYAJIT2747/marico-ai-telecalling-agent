@@ -206,11 +206,20 @@ async function speak(text, onlyIfBusy = false) {
     await new Promise((res) => (audio.onended = res));
   } catch (e) { /* audio is best-effort */ }
 }
-// While the agent is thinking > 1.2 s, play a short human filler (masks LLM latency on a call).
+// Filler only when the agent is genuinely slow (> 2.5 s), at most once every 3 turns, and
+// varied, so it masks latency without sounding robotic.
+const FILLERS = { Hindi: ["जी, एक second...", "हम्म, देख रहा हूँ...", "जी..."],
+                  default: ["One second, please...", "Hmm, let me check...", "Okay..."] };
+let turnNo = 0, lastFillerTurn = -10;
 function startFiller() {
   clearTimeout(fillerTimer);
-  if (!voiceOn()) return;
-  fillerTimer = setTimeout(() => speak(FILLER[selected && selected.language] || FILLER.Hindi, true), 1200);
+  turnNo++;
+  if (!voiceOn() || turnNo - lastFillerTurn < 3) return;
+  fillerTimer = setTimeout(() => {
+    const list = FILLERS[selected && selected.language] || FILLERS.Hindi;
+    lastFillerTurn = turnNo;
+    speak(list[turnNo % list.length], true);
+  }, 2500);
 }
 function stopFiller() { clearTimeout(fillerTimer); }
 
