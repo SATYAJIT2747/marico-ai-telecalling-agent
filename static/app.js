@@ -246,11 +246,20 @@ function langOf(text) {
 let voices = [];
 const loadVoices = () => { voices = window.speechSynthesis ? speechSynthesis.getVoices() : []; };
 if (window.speechSynthesis) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+// One consistent MALE agent voice per language for the whole call (no male/female jumps).
+const MALE = /madhur|prabhat|valluvar|mohan|niranjan|gagan|midhun|bashkar|manohar|hemant|ravi|male/i;
+const FEMALE = /swara|neerja|pallavi|shruti|dhwani|sapna|sobhana|tanishaa|aarohi|heera|kalpana|female|google/i;
+const voiceCache = {};
 function browserVoice(lang) {
+  if (voiceCache[lang] !== undefined) return voiceCache[lang];
+  if (!voices.length) return null;  // voice list not loaded yet: use server TTS this time, decide later
   const cands = voices.filter((v) => v.lang.replace("_", "-").toLowerCase() === lang.toLowerCase());
-  const score = (v) => (/natural|online|neural/i.test(v.name) ? 2 : 0) + (/google/i.test(v.name) ? 1 : 0)
-    + (/madhur|prabhat|male/i.test(v.name) ? 0.5 : 0);
-  return cands.sort((a, b) => score(b) - score(a))[0];
+  const score = (v) => (MALE.test(v.name) ? 4 : 0) - (FEMALE.test(v.name) ? 3 : 0)
+    + (/natural|online|neural/i.test(v.name) ? 2 : 0);
+  const best = cands.sort((a, b) => score(b) - score(a))[0];
+  // No male voice for this language in the browser -> use the server's male neural voice.
+  voiceCache[lang] = best && score(best) > 0 ? best : null;
+  return voiceCache[lang];
 }
 function stopSpeaking() {
   if (audio) audio.pause();
@@ -264,7 +273,7 @@ async function speak(text, onlyIfBusy = false) {
   if (v) {
     stopSpeaking();
     const u = new SpeechSynthesisUtterance(text);
-    u.voice = v; u.lang = v.lang; u.rate = 1.05;
+    u.voice = v; u.lang = v.lang; u.rate = 1.2;
     await new Promise((res) => { u.onend = res; u.onerror = res; speechSynthesis.speak(u); });
     return;
   }

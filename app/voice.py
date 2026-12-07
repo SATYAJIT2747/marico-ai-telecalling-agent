@@ -77,7 +77,7 @@ def clean_transcript(text: str) -> str:
 async def _synth(text: str, voice: str, path):
     # Hard timeout: a late voice is worse than none (the browser then shows text only).
     tmp = path.with_suffix(".part")
-    await asyncio.wait_for(edge_tts.Communicate(text, voice, rate="+8%").save(str(tmp)), timeout=6)
+    await asyncio.wait_for(edge_tts.Communicate(text, voice, rate="+18%").save(str(tmp)), timeout=6)
     tmp.replace(path)  # only complete files enter the cache
 
 
