@@ -310,6 +310,7 @@ setBusy = function (b) { _setBusy(b); $("micBtn").disabled = !(callId && !b); if
 // Whisper. Recording stops by itself after ~1.3 s of silence once you have spoken, or when
 // you click the mic again.
 let stream = null, recorder = null, chunks = [], vadTimer = null;
+const SILENCE_MS = 3000;  // pause this long after speaking = end of your turn (click 🎙 to send sooner)
 function micStatus(text) { $("msg").placeholder = text || "Reply as the retailer (Hindi / English / Hinglish)…"; }
 
 async function getStream() {
@@ -335,7 +336,7 @@ async function listen() {
     $("micBtn").classList.remove("rec"); micStatus("Didn't hear you. Click 🎙 and speak");
   };
   recorder.start();
-  $("micBtn").classList.add("rec"); micStatus("🎙 Listening… speak now (stops when you pause)");
+  $("micBtn").classList.add("rec"); micStatus("🎙 Listening… speak now (sends after a 3 s pause, or click 🎙 to send now)");
 
   // Simple voice-activity detection on the mic level.
   const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -349,7 +350,7 @@ async function listen() {
     let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
     const now = performance.now();
     if (peak > 18) { loudFrames++; if (loudFrames >= 3) spoke = true; lastLoud = now; }
-    const done = (spoke && now - lastLoud > 900) || now - t0 > 15000 || (!spoke && now - t0 > 8000);
+    const done = (spoke && now - lastLoud > SILENCE_MS) || now - t0 > 30000 || (!spoke && now - t0 > 8000);
     if (done && recorder.state === "recording") { clearInterval(vadTimer); ctx.close(); recorder.stop(); }
     if (recorder.state !== "recording") { clearInterval(vadTimer); ctx.close().catch(() => {}); }
   }, 100);
