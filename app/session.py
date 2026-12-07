@@ -15,6 +15,14 @@ from .agent.graph import get_graph
 from .agent.router import stage
 from .services import orders, outcomes, retailers
 
+GOODBYE = re.compile(r"धन्यवाद|नमस्कार|अलविदा|शुभ दिन|thank|bye|நன்றி|வணக்கம்|ధన్యవాదాలు|ಧನ್ಯವಾದ|આભાર|ধন্যবাদ|നന്ദി", re.I)
+
+
+def call_verified(call_id: str) -> bool:
+    r = db.row("SELECT verified FROM calls WHERE call_id = ?", (call_id,))
+    return bool(r and r["verified"])
+
+
 CALL_CONNECTED = "[Call connected. The retailer has picked up and said: \"Hello?\"]"
 
 
@@ -31,7 +39,7 @@ def _text(msg) -> str:
 
 def speakable(text: str) -> str:
     """Spoken-channel hygiene: the LLM sometimes emits markdown; a phone call can't."""
-    text = re.split(r"<\|", text)[0]  # leaked raw tool-call tokens (e.g. "<|endcall|>{...}")
+    text = re.split(r"<\||<toolcall|<function=", text)[0]  # leaked raw tool-call text, never spoken
     text = re.sub(r"[*_#`]+", "", text)
     text = re.sub(r"^\s*[-•]\s*", "", text, flags=re.M)
     return re.sub(r"\s*\n+\s*", " ", text).strip()
@@ -78,6 +86,18 @@ def _run(call_id: str, text: str) -> dict:
     if order and not call["ended_at"] and "?" not in reply:
         outcomes.end_call(call_id, "ORDER_PLACED",
                           f"Order {order['order_id']} placed, Rs{order['total_value_inr']:.0f}")
+    # Same net for the other terminal actions: callback booked / do-not-call recorded, the agent
+    # said goodbye (no question) but did not call end_call.
+    elif not order and not call["ended_at"] and "?" not in reply:
+        cb = db.row("SELECT requested_time FROM callbacks WHERE call_id = ?", (call_id,))
+        dnc = db.row("SELECT 1 FROM escalations WHERE call_id = ? AND category = 'DO_NOT_CALL'", (call_id,))
+        if dnc:
+            outcomes.end_call(call_id, "DO_NOT_CALL", "Retailer asked not to be called again.")
+        elif cb:
+            outcomes.end_call(call_id, "CALLBACK", f"Callback requested for {cb['requested_time']}.")
+        elif call_verified(call_id) and not orders.cart(call_id)["lines"] and GOODBYE.search(reply):
+            # Polite goodbye with an empty cart, but no end_call (CS09) -> NO_ORDER.
+            outcomes.end_call(call_id, "NO_ORDER", "Retailer did not want to order today.")
     out = _state(call_id, new)
     out["reply"] = reply
     return out

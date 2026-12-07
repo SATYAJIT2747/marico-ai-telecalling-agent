@@ -10,7 +10,7 @@ from langgraph.prebuilt import InjectedState
 
 from .. import db
 from .intents import detect, mentions_box_without_pieces
-from .verify import mentioned_families, norm_pack, pack_sizes
+from .verify import AFFIRM, mentioned_families, norm_pack, pack_sizes, spoken_quantities
 from ..services import catalog, orders, outcomes, recommend, retailers
 
 CallId = Annotated[str, InjectedState("call_id")]
@@ -101,8 +101,58 @@ def _retailer_asked_for(messages: list, sku_id: str) -> bool:
         start = idx[-4] if len(idx) >= 4 else idx[1]
         recent = " ".join(m.content for m in messages[start:idx[-1]]
                           if isinstance(m, (AIMessage, HumanMessage)) and isinstance(m.content, str))
-        return is_fam(recent)
-    return False
+        if is_fam(recent):
+            return True
+    # (d) the retailer's answer to a clarifying question: they named the product in their PREVIOUS
+    # message ('Parachute 200 ml ke 2 box'), the agent asked 'how many pieces?', and now they
+    # answer with the number / pack ('24 piece', '200 ml wali').
+    prev_h = messages[idx[-2]].content if len(idx) >= 3 and isinstance(messages[idx[-2]].content, str) else ""
+    return is_fam(prev_h) and bool(spoken_quantities(last) or pack_sizes(last))
+
+
+def _last_exchange(messages: list) -> tuple[str, str]:
+    """(retailer's latest message, the agent's message just before it)."""
+    idx = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if not idx:
+        return "", ""
+    last = messages[idx[-1]].content if isinstance(messages[idx[-1]].content, str) else ""
+    prev_ai = next((m.content for m in reversed(messages[:idx[-1]])
+                    if isinstance(m, AIMessage) and isinstance(m.content, str) and m.content.strip()), "")
+    return last, prev_ai
+
+
+def _quantity_from_retailer(messages: list, qty: int) -> bool:
+    """The number must come from the retailer: said in their latest message ('15 kar do',
+    'do darjan'), or proposed by the agent just before and accepted ('पिछली बार 12 लिए थे' ->
+    'haan wahi'; 'sirf 13 hain' -> 'jitna hai utna'). The agent never picks a number itself
+    (CS11: 'thoda zyada' was saved as the available stock)."""
+    last, prev_ai = _last_exchange(messages)
+    said = spoken_quantities(last)
+    if qty in said:
+        return True
+    if qty in spoken_quantities(prev_ai) and AFFIRM.search(last):
+        return True
+    # Answer to a clarifying question that carries no number of its own ('200 ml wali'):
+    # the quantity they gave in their previous message still stands.
+    idx = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    prev_h = messages[idx[-2]].content if len(idx) >= 3 and isinstance(messages[idx[-2]].content, str) else ""
+    return not said and qty in spoken_quantities(prev_h)
+
+
+def _pack_is_ambiguous(messages: list, p: dict, call_id: str) -> bool:
+    """'Parachute ki chhoti bottle' names a brand with several packs but no pack size. Allowed
+    only if the pack is in their message or the agent just proposed exactly this pack."""
+    if p["SKU_ID"] in {l["sku_id"] for l in orders.cart(call_id)["lines"]}:
+        return False  # a change to a line already in the order ('Parachute 20 kar do')
+    last, prev_ai = _last_exchange(messages)
+    fams = [skus for _, skus in mentioned_families(last) if p["SKU_ID"] in skus]
+    if not fams or any(len(s) == 1 for s in fams):
+        return False  # not named here (other guard), or named unambiguously ('Set Wet Hair Gel')
+    pack = norm_pack(p["Pack_Size"])
+    if pack in pack_sizes(last):
+        return False
+    proposed = any(p["SKU_ID"] in s for _, s in mentioned_families(prev_ai)) and pack in pack_sizes(prev_ai)
+    return not proposed
 
 
 @tool
@@ -146,7 +196,21 @@ def set_order_item(sku_id: str, quantity_units: int, call_id: CallId, messages: 
                 "instruction": "Never add items on your own. Only add what the retailer named, or what "
                                "you proposed and they accepted with a yes or a number. Ask them first."}
     last = next((m.content for m in reversed(messages) if isinstance(m, HumanMessage)), "")
-    if isinstance(last, str) and any(n == "QTY_RANGE" for n, _ in detect(last)):
+    intents = {n for n, _ in detect(last)} if isinstance(last, str) else set()
+    if "UNCLEAR" in intents:
+        return {"ok": False, "error": "RETAILER_MESSAGE_UNCLEAR",
+                "instruction": "Their message was unclear. Add nothing; ask them to repeat product and quantity."}
+    p = catalog.get_product(sku_id)
+    if p and _pack_is_ambiguous(messages, p, call_id):
+        return {"ok": False, "error": "PACK_SIZE_NOT_SPECIFIED",
+                "instruction": f"They did not say which {p['Product_Name']} pack. Add nothing; ask which "
+                               "pack size (e.g. 200 ml या 500 ml?)."}
+    if int(quantity_units) > 0 and not _quantity_from_retailer(messages, int(quantity_units)):
+        return {"ok": False, "error": "QUANTITY_NOT_SAID_BY_RETAILER",
+                "instruction": "The retailer did not say this number. Never choose a quantity yourself (not "
+                               "the stock, not the last order). Ask for the exact number of pieces; you may "
+                               "mention the last quantity as a reference."}
+    if "QTY_RANGE" in intents:
         return {"ok": False, "error": "QUANTITY_IS_A_RANGE",
                 "instruction": "They gave a range or a speech-merged number (e.g. '1520' = '15-20'). "
                                "Add nothing; ask which exact number of pieces, e.g. '15 या 20 piece?'."}
@@ -191,10 +255,22 @@ def get_order_summary(call_id: CallId) -> dict:
 
 
 @tool
-def place_order(retailer_confirmed: bool, call_id: CallId) -> dict:
+def place_order(retailer_confirmed: bool, call_id: CallId, messages: Messages) -> dict:
     """Finalise the order after the retailer explicitly said yes to the latest read-back."""
     if not retailer_confirmed:
         return {"ok": False, "error": "Retailer has not explicitly confirmed."}
+    # Code, not trust: the retailer must have answered AFTER the read-back, and with a yes
+    # (CS17: on 'bas itna hi' the model read back and placed in the same turn).
+    last, _ = _last_exchange(messages)
+    hi = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1)
+    read_back_before = any(isinstance(m, AIMessage) and any(tc["name"] == "get_order_summary"
+                                                            for tc in m.tool_calls or [])
+                           for m in messages[:hi])
+    if not read_back_before or not AFFIRM.search(last) \
+            or re.search(r"\bnahi|nahin|नहीं|\bno\b|ruko|रुको", last, re.I):
+        return {"ok": False, "error": "NO_YES_TO_READ_BACK",
+                "instruction": "Read the order back (from get_order_summary) and ask 'क्या main यह order "
+                               "place कर दूँ?'. Place it only after their clear yes in the NEXT message."}
     res = _safe(lambda: orders.place_order(call_id))
     if res.get("ok"):
         o = res["order"]

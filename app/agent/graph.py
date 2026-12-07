@@ -21,9 +21,9 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from .. import db
 from ..config import API_KEYS, LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
-from ..services import catalog, orders
+from ..services import catalog, orders, outcomes
 from .intents import detect
-from .verify import NOTED_RX, TOTAL_RX, claims_unsaved, first_question, mentioned_families, order_quantities
+from .verify import AFFIRM, NEG_RX, spoken_quantities, NOTED_RX, TOTAL_RX, claims_unsaved, first_question, mentioned_families, order_quantities
 from .prompts import build_system_prompt
 from .router import STAGE_TOOLS, stage
 from .tools import ALL_TOOLS
@@ -106,6 +106,67 @@ def recent_turns(messages: list, keep: int = KEEP_TURNS) -> list:
     return messages[humans[-keep]:] if len(humans) > keep else messages
 
 
+MAX_TOOL_ROUNDS = 6  # per retailer turn; beyond this the model must answer (no tools)
+_TOOL_NAMES = {t.name.replace("_", "").lower(): t.name for t in ALL_TOOLS}
+# Tool calls some models write as TEXT instead of real calls (both seen in evals):
+#   endcall({"outcome":"NOORDER","summary":"..."})
+#   <toolcall> <function=setorderitem> <parameter=quantityunits> 13.0 </parameter> ... </function>
+XML_CALL = re.compile(r"<function=(\w+)>(.*?)(?:</function>|$)", re.S)
+XML_PARAM = re.compile(r"<parameter=(\w+)>\s*(.*?)\s*</parameter>", re.S)
+JSON_CALL = re.compile(r"\b(" + "|".join(sorted({n for n in _TOOL_NAMES} | {t.name for t in ALL_TOOLS}, key=len,
+                                                 reverse=True)) + r")\s*\(\s*(\{.*?\})?\s*\)", re.I | re.S)
+TOOL_JUNK = re.compile(r"</?toolcall>|<function=.*?(</function>|$)|<\|.*", re.S)
+
+
+def _arg_name(tool, key: str) -> str:
+    keys = {k.replace("_", "").lower(): k for k in tool.args}
+    return keys.get(key.replace("_", "").lower(), key)
+
+
+def _cast(v: str):
+    v = v.strip().strip('"')
+    if re.fullmatch(r"-?\d+(\.0+)?", v):
+        return int(float(v))
+    return {"true": True, "false": False}.get(v.lower(), v)
+
+
+def as_real_toolcall(resp: AIMessage, allowed: list) -> AIMessage:
+    """Turn a tool call written as text into a REAL tool call (so guards run and nothing is
+    spoken). Only tools allowed in the current stage; otherwise the text is just stripped."""
+    text = resp.content if isinstance(resp.content, str) else ""
+    if resp.tool_calls or not text:
+        return resp
+    name, args = None, {}
+    m = XML_CALL.search(text)
+    if m:
+        name = m.group(1)
+        args = {k: _cast(v) for k, v in XML_PARAM.findall(m.group(2))}
+    else:
+        m = JSON_CALL.search(text)
+        if m:
+            name = m.group(1)
+            try:
+                import json
+                args = json.loads(m.group(2) or "{}")
+            except ValueError:
+                args = {}
+    if not name:
+        return resp
+    real = _TOOL_NAMES.get(name.replace("_", "").lower())
+    tool = next((t for t in allowed if t.name == real), None)
+    spoken = JSON_CALL.sub("", TOOL_JUNK.sub("", text)).strip()
+    if not tool:
+        return resp.model_copy(update={"content": spoken})
+    args = {_arg_name(tool, k): v for k, v in args.items()}
+    if real == "end_call" and "outcome" in args:
+        want = str(args["outcome"]).upper().replace("_", "")
+        args["outcome"] = next((o for o in outcomes.OUTCOMES if o.replace("_", "") == want), "NO_ORDER")
+        args.setdefault("summary", "Call ended.")
+    log.warning("rescued text tool call -> %s(%s)", real, args)
+    return AIMessage(content=spoken, tool_calls=[{"name": real, "args": args, "id": f"rescued-{int(time.time()*1000)}"}],
+                     response_metadata=resp.response_metadata)
+
+
 LINE_UNCLEAR = {
     "Hindi": "माफ़ कीजिए जी, लाइन थोड़ी साफ़ नहीं है। क्या आप एक बार फिर से बोल सकते हैं?",
     "default": "Sorry, the line is not very clear. Could you please say that again?",
@@ -143,12 +204,24 @@ def build_graph():
         prompt = build_system_prompt(state["call_id"], st)
         last = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
         hints = detect(last.content if last and isinstance(last.content, str) else "") if not opening else []
+        # Accepted proposal: the agent proposed product + qty, the retailer said yes ('theek hai
+        # jitna hai utna bhej do') -> save it now instead of asking again (CS13).
+        if not opening and st == "ordering" and last and isinstance(last.content, str):
+            prev_ai = next((m.content for m in reversed(state["messages"]) if isinstance(m, AIMessage)
+                            and isinstance(m.content, str) and m.content.strip()), "")
+            if AFFIRM.search(last.content) and not NEG_RX.search(last.content) \
+                    and spoken_quantities(prev_ai) and mentioned_families(prev_ai):
+                hints.append(("ACCEPTED", "The retailer ACCEPTED the product and quantity you just "
+                              "proposed: call set_order_item for it NOW. Do not ask them to confirm again."))
         if hints:  # appended LAST so the cacheable prompt prefix is unchanged
             prompt += "\nTURN HINTS (from the retailer's latest message):\n" + "\n".join(
                 f"- {h}" for _, h in hints)
         system = SystemMessage(prompt)
         t = time.time()
-        chain = plain if opening else chains[st]
+        hi_idx = max(i for i, m in enumerate(state["messages"]) if isinstance(m, HumanMessage))
+        rounds = sum(1 for m in state["messages"][hi_idx:] if isinstance(m, AIMessage) and m.tool_calls)
+        # Loop cap: after MAX_TOOL_ROUNDS tool rounds in one turn, the model must just answer.
+        chain = plain if opening or rounds >= MAX_TOOL_ROUNDS else chains[st]
         recent = recent_turns(state["messages"])
         cid = state["call_id"]
         try:
@@ -160,9 +233,11 @@ def build_graph():
                 log.warning("[%s] all models rate-limited, retrying in 4s", cid)
                 time.sleep(4)
                 resp = invoke_with_failover(chain, [system] + recent, cid)
+            if chain is not plain:
+                resp = as_real_toolcall(resp, STAGE_TOOLS[st])
 
             # Verifier (code): reject a reply that claims an action no tool performed this turn.
-            if not opening and not resp.tool_calls and st in ("ordering", "confirming"):
+            if not opening and not resp.tool_calls and st in ("ordering", "confirming") and chain is not plain:
                 hi = max(i for i, m in enumerate(state["messages"]) if isinstance(m, HumanMessage))
                 done = {m.name for m in state["messages"][hi:] if isinstance(m, ToolMessage)}
                 text = resp.content if isinstance(resp.content, str) else str(resp.content)
@@ -200,10 +275,18 @@ def build_graph():
                     if cands:
                         fix += " Recently discussed products: " + "; ".join(
                             f"{c} {catalog.label(catalog.get_product(c))}" for c in cands[:8]) + "."
-                    resp = invoke_with_failover(forced[st], [SystemMessage(prompt + "\n" + fix)] + recent, cid)
+                    resp = as_real_toolcall(invoke_with_failover(
+                        forced[st], [SystemMessage(prompt + "\n" + fix)] + recent, cid), STAGE_TOOLS[st])
             # One question per turn, enforced: also drops any retailer answer the model invents.
             if not resp.tool_calls and isinstance(resp.content, str):
-                cut = first_question(resp.content)
+                # Market intelligence is never lost: a competitor mention the model did not log
+                # is logged by code (CS19: the model escalated it as a 'discount' instead).
+                if any(n == "COMPETITOR" for n, _ in hints) and not any(
+                        isinstance(m, ToolMessage) and m.name == "log_market_insight"
+                        for m in state["messages"][hi_idx:]):
+                    outcomes.log_insight(cid, last.content)
+                    log.info("[%s] competitor insight logged by code", cid)
+                cut = first_question(TOOL_JUNK.sub("", resp.content).strip())
                 if cut != resp.content:
                     resp = resp.model_copy(update={"content": cut})
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call

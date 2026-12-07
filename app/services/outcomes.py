@@ -24,7 +24,8 @@ def schedule_callback(call_id: str, requested_time: str, reason: str) -> dict:
         "INSERT INTO callbacks(call_id, retailer_id, requested_time, reason, created_at) VALUES(?,?,?,?,?)",
         (call_id, rid, requested_time, reason, _now()),
     )
-    return {"ok": True, "callback_id": cid, "requested_time": requested_time}
+    return {"ok": True, "callback_id": cid, "requested_time": requested_time,
+            "instruction": "Confirm the time briefly, say goodbye, and call end_call(CALLBACK)."}
 
 
 def escalate(call_id: str, category: str, details: str) -> dict:

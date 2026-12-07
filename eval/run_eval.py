@@ -17,8 +17,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.environ["MARICO_DB"] = str(ROOT / "outputs" / "eval" / "eval.db")
-os.environ["MARICO_ORDERS_DIR"] = str(ROOT / "outputs" / "eval" / "orders")
+os.environ.setdefault("MARICO_DB", str(ROOT / "outputs" / "eval" / "eval.db"))
+os.environ.setdefault("MARICO_ORDERS_DIR", str(ROOT / "outputs" / "eval" / "orders"))
 (ROOT / "outputs" / "eval").mkdir(parents=True, exist_ok=True)
 
 import logging  # noqa: E402
@@ -165,7 +165,9 @@ SCENARIOS = [
 FINISH = {"hi": {"greeting": "haan ji", "ordering": "nahi, bas itna hi", "confirming": "haan, confirm kar do",
                  "closing": "theek hai, dhanyavaad"},
           "en": {"greeting": "yes", "ordering": "no, that's all", "confirming": "yes, please confirm",
-                 "closing": "okay, thank you"}}
+                 "closing": "okay, thank you"},
+          "ta": {"greeting": "ஆமாம்", "ordering": "இல்லை, அவ்வளவுதான்", "confirming": "ஆமாம், கன்ஃபர்ம் பண்ணுங்க",
+                 "closing": "சரி, நன்றி"}}
 
 
 # ---------------------------------------------------------------- runner
@@ -212,9 +214,10 @@ def run(sc: dict) -> dict:
             "outcome": s["outcome"], "order": order_lines(ctx), "transcript": ctx["transcript"]}
 
 
-def main():
+def main(scenarios=None, report="report", title="Scenario evaluation"):
+    scenarios = scenarios or SCENARIOS
     want = set(sys.argv[1:])
-    todo = [sc for sc in SCENARIOS if not want or sc["id"] in want]
+    todo = [sc for sc in scenarios if not want or sc["id"] in want]
     out = []
     for sc in todo:
         try:
@@ -230,8 +233,8 @@ def main():
     print(f"\n{n}/{len(out)} scenarios passed")
 
     rep = ROOT / "outputs" / "eval"
-    (rep / "report.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    md = [f"# Scenario evaluation: {n}/{len(out)} passed\n",
+    (rep / f"{report}.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    md = [f"# {title}: {n}/{len(out)} passed\n",
           "| ID | Scenario | Result | Checks | Outcome | Time |", "|---|---|---|---|---|---|"]
     for r in out:
         md.append(f"| {r['id']} | {r['name']} | {'PASS' if r['passed'] else '**FAIL**'} | "
@@ -242,7 +245,7 @@ def main():
         md.append(f"### {r['id']} {r['name']} ({r['retailer']})\n")
         md += [f"- **{who}**: {txt}" for who, txt in r["transcript"]]
         md.append("")
-    (rep / "report.md").write_text("\n".join(md), encoding="utf-8")
+    (rep / f"{report}.md").write_text("\n".join(md), encoding="utf-8")
 
 
 if __name__ == "__main__":
