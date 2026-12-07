@@ -16,10 +16,12 @@ structured order.
 | 2 | 07 Dec | Project setup: `.venv` via uv, folders | ✅ Done | langgraph, langchain-google-genai, flask, edge-tts, openpyxl, pandas |
 | 3 | 07 Dec | **Data layer** `app/db.py` — Excel → SQLite + operational tables | ✅ Done | 100 retailers, 20 SKUs, 1000 history rows, 200 inventory rows, 19 scenarios |
 | 4 | 07 Dec | **Services** — catalogue/stock, retailer memory, recommendation engine | ✅ Done | `app/services/catalog.py`, `retailers.py`, `recommend.py` |
-| 5 | 07 Dec | Services — order cart + call outcomes (callbacks, escalations, DNC…) | 🔄 In progress | `orders.py`, `outcomes.py` |
-| 6 | | LangGraph agent (text chat) + tools + guardrails | ⏳ Next | |
-| 7 | | CLI chat to test the agent | ⏳ | |
-| 8 | | Planner + call queue + parallel workers | ⏳ | |
+| 5 | 07 Dec | Services — order cart + call outcomes (callbacks, escalations, DNC…) | ✅ Done | `orders.py`, `outcomes.py`; guardrails tested (stock cap, read-back before place, atomic stock decrement) |
+| 6 | 07 Dec | LangGraph agent (text chat) + 12 tools + guardrails | ✅ Done | `app/agent/` — identity gate, dynamic prompt with call brief, cross-sell enforced in code |
+| 7 | 07 Dec | CLI chat + session API | ✅ Done | `python -m app.cli R003` — full Hindi order call passes (change 10→15, cross-sell, read-back, explicit yes, order JSON) |
+| 7a | 07 Dec | Model setup for free tier | ✅ Done | `gemini-2.5-flash` retired for new keys → primary `gemini-3.5-flash-lite`, fallback `gemini-4-hydrogen` → `gemini-2.5-flash-lite`; shared rate limiter (14 RPM); if all models fail the agent says "line not clear, please repeat" instead of crashing |
+| 7b | | ⚠️ Open issue: free-tier latency 4–25 s/turn | 🔎 | Fix: claim AI Pro API credits → paid key → Gemini 4 Neon / faster responses |
+| 8 | | Planner + call queue + parallel workers | ⏳ Next | |
 | 9 | | Flask server + HTML chat UI | ⏳ | |
 | 10 | | Voice: browser mic (STT) + edge-tts (TTS) | ⏳ | |
 | 11 | | AI retailer simulator + 19-scenario test runner | ⏳ | |
@@ -65,11 +67,23 @@ tests/         scenario test runner
 docs/          architecture & business documents
 ```
 
+## 🤖 Model & rate limits
+
+| Model | Status on our key (07 Dec) | Role |
+|---|---|---|
+| gemini-3.5-flash-lite | ✅ works, ~1–3 s (spikes to 15 s) | Primary |
+| gemini-4-hydrogen | ⚠️ often "high demand" (503) | Fallback 1 |
+| gemini-2.5-flash-lite | fallback | Fallback 2 |
+| gemini-4-neon / carbon | ❌ 429 — free tier has no quota | Needs AI Pro API credits on the key's project |
+
+Change model via `.env`: `MODEL_NAME=...`, `FALLBACK_MODELS=a,b`, `LLM_RPM=14`.
+
 ## ▶️ How to run (so far)
 
 ```bash
 uv venv .venv && uv pip install --python .venv/Scripts/python.exe langgraph langchain-google-genai flask edge-tts openpyxl python-dotenv pandas
 .venv/Scripts/python.exe -m app.db        # build data/marico.db from the Excel
+.venv/Scripts/python.exe -m app.cli R003  # chat with the agent as retailer R003 (add --debug to see tool calls)
 ```
 
 Create `.env` in the project root:

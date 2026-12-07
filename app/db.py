@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS calls(
     call_id TEXT PRIMARY KEY, retailer_id TEXT, mode TEXT,
     started_at TEXT, ended_at TEXT, verified INTEGER DEFAULT 0,
     outcome TEXT, summary TEXT,
-    cart_version INTEGER DEFAULT 0, summary_version INTEGER DEFAULT -1,
+    cart_version INTEGER DEFAULT 0, summary_version INTEGER DEFAULT -1, xsell_offered INTEGER DEFAULT 0,
     transcript TEXT);
 CREATE TABLE IF NOT EXISTS cart_items(
     call_id TEXT, sku_id TEXT, qty INTEGER, PRIMARY KEY(call_id, sku_id));
