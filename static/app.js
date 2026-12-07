@@ -193,14 +193,48 @@ const FILLER = { Hindi: "जी, एक second...", default: "One second, please
 let audio = null, fillerTimer = null;
 const voiceOn = () => $("voiceOn").checked;
 
+// TTS: 1) the browser's own voice engine (instant; Edge ships Microsoft neural Indian voices,
+// Chrome has Google voices), 2) fallback: server neural TTS (edge-tts) if the browser has no
+// voice for that language.
+const SCRIPT_LANG = [[/[ऀ-ॿ]/g, "hi-IN"], [/[஀-௿]/g, "ta-IN"], [/[ఀ-౿]/g, "te-IN"],
+  [/[઀-૿]/g, "gu-IN"], [/[ಀ-೿]/g, "kn-IN"], [/[ഀ-ൿ]/g, "ml-IN"], [/[ঀ-৿]/g, "bn-IN"]];
+function langOf(text) {
+  let best = "en-IN", n = 0;
+  for (const [rx, code] of SCRIPT_LANG) { const k = (text.match(rx) || []).length; if (k > n) { n = k; best = code; } }
+  if (best === "hi-IN" && selected && selected.language === "Marathi") best = "mr-IN";
+  return best;
+}
+let voices = [];
+const loadVoices = () => { voices = window.speechSynthesis ? speechSynthesis.getVoices() : []; };
+if (window.speechSynthesis) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+function browserVoice(lang) {
+  const cands = voices.filter((v) => v.lang.replace("_", "-").toLowerCase() === lang.toLowerCase());
+  const score = (v) => (/natural|online|neural/i.test(v.name) ? 2 : 0) + (/google/i.test(v.name) ? 1 : 0)
+    + (/madhur|prabhat|male/i.test(v.name) ? 0.5 : 0);
+  return cands.sort((a, b) => score(b) - score(a))[0];
+}
+function stopSpeaking() {
+  if (audio) audio.pause();
+  if (window.speechSynthesis) speechSynthesis.cancel();
+}
+
 async function speak(text, onlyIfBusy = false) {
   if (!voiceOn() || !text) return;
+  if (onlyIfBusy && !busy) return;  // reply already arrived: skip stale filler
+  const lang = langOf(text), v = browserVoice(lang);
+  if (v) {
+    stopSpeaking();
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = v; u.lang = v.lang; u.rate = 1.05;
+    await new Promise((res) => { u.onend = res; u.onerror = res; speechSynthesis.speak(u); });
+    return;
+  }
   try {
     const r = await fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, language: selected && selected.language }) });
     if (!r.ok) return;
-    if (onlyIfBusy && !busy) return;  // reply already arrived: skip stale filler
-    if (audio) audio.pause();
+    if (onlyIfBusy && !busy) return;
+    stopSpeaking();
     audio = new Audio(URL.createObjectURL(await r.blob()));
     await audio.play();
     await new Promise((res) => (audio.onended = res));
@@ -253,7 +287,7 @@ async function listen() {
   let s;
   try { s = await getStream(); }
   catch (e) { addMsg("error", "Microphone blocked: " + e.message + " Click the 🔒 in the address bar → allow microphone, then reload."); return; }
-  if (audio) audio.pause();  // barge-in: stop the agent talking
+  stopSpeaking();  // barge-in: stop the agent talking
   chunks = [];
   recorder = new MediaRecorder(s);
   recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
@@ -273,7 +307,7 @@ async function listen() {
     let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
     const now = performance.now();
     if (peak > 12) { spoke = true; lastLoud = now; }
-    const done = (spoke && now - lastLoud > 1300) || now - t0 > 15000 || (!spoke && now - t0 > 8000);
+    const done = (spoke && now - lastLoud > 900) || now - t0 > 15000 || (!spoke && now - t0 > 8000);
     if (done && recorder.state === "recording") { clearInterval(vadTimer); ctx.close(); recorder.stop(); }
     if (recorder.state !== "recording") { clearInterval(vadTimer); ctx.close().catch(() => {}); }
   }, 100);
