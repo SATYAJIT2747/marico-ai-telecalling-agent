@@ -87,6 +87,20 @@ def tts():
         return jsonify({"error": f"tts failed: {e}"}), 502
 
 
+@app.post("/api/stt")
+def stt():
+    f = request.files.get("audio")
+    if not f:
+        return jsonify({"error": "no audio"}), 400
+    data = f.read()
+    if len(data) < 2000:
+        return jsonify({"text": ""})
+    try:
+        return jsonify({"text": voice.stt(data, f.filename or "speech.webm", request.form.get("language"))})
+    except Exception as e:
+        return jsonify({"error": f"speech recognition failed: {str(e)[:200]}"}), 502
+
+
 @app.post("/api/campaign/plan")
 def campaign_plan():
     plan = planner.plan_day()

@@ -39,6 +39,27 @@ def voice_for(text: str, language: str | None = None) -> str:
     return v
 
 
+WHISPER_LANG = {"Hindi": "hi", "Tamil": "ta", "Telugu": "te", "Gujarati": "gu", "Kannada": "kn",
+                "Malayalam": "ml", "Marathi": "mr", "Bengali": "bn", "Assamese": "as", "Odia": None,
+                "English": "en"}
+_groq = None
+
+
+def stt(audio: bytes, filename: str = "speech.webm", language: str | None = None) -> str:
+    """Speech -> text with Groq Whisper (free tier, ~0.5 s). The retailer's language is a hint;
+    a hint of None lets Whisper auto-detect (handles a mid-call switch to English)."""
+    global _groq
+    if _groq is None:
+        from groq import Groq
+        _groq = Groq()
+    kw = {"language": WHISPER_LANG.get(language)} if WHISPER_LANG.get(language) else {}
+    r = _groq.audio.transcriptions.create(
+        file=(filename, audio), model="whisper-large-v3-turbo", temperature=0,
+        prompt="Kirana order call: Parachute, Saffola Gold, Saffola Oats, Livon, Set Wet, Nihar, "
+               "piece, ml, litre, order, haan, nahi, bas itna hi.", **kw)
+    return (r.text or "").strip()
+
+
 async def _synth(text: str, voice: str, path):
     await edge_tts.Communicate(text, voice, rate="+8%").save(str(path))
 

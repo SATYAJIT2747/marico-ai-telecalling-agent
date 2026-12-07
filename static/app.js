@@ -224,18 +224,66 @@ addMsg = function (role, text) {
 const _setBusy = setBusy;
 setBusy = function (b) { _setBusy(b); $("micBtn").disabled = !(callId && !b); if (b && callId) startFiller(); else stopFiller(); };
 
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null;
-function listen() {
-  if (!SR) { alert("Speech recognition needs Chrome or Edge."); return; }
-  if (rec) { rec.stop(); return; }
-  rec = new SR();
-  rec.lang = STT_LANG[selected && selected.language] || "hi-IN";
-  rec.interimResults = false; rec.maxAlternatives = 1;
-  $("micBtn").classList.add("rec");
-  rec.onresult = (e) => { const t = e.results[0][0].transcript; if (t) sendText(t); };
-  rec.onend = () => { rec = null; $("micBtn").classList.remove("rec"); };
-  rec.onerror = () => { rec = null; $("micBtn").classList.remove("rec"); };
-  rec.start();
+// Speech-to-text: record in the browser (any modern browser), transcribe on the server with
+// Whisper. Recording stops by itself after ~1.3 s of silence once you have spoken, or when
+// you click the mic again.
+let stream = null, recorder = null, chunks = [], vadTimer = null;
+function micStatus(text) { $("msg").placeholder = text || "Reply as the retailer (Hindi / English / Hinglish)…"; }
+
+async function getStream() {
+  if (stream) return stream;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    throw new Error("This browser cannot access the microphone (open http://127.0.0.1:5000, not a file).");
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  return stream;
+}
+
+async function listen() {
+  if (recorder && recorder.state === "recording") { recorder.stop(); return; }  // click again = stop
+  if (!callId || busy) return;
+  let s;
+  try { s = await getStream(); }
+  catch (e) { addMsg("error", "Microphone blocked: " + e.message + " Click the 🔒 in the address bar → allow microphone, then reload."); return; }
+  if (audio) audio.pause();  // barge-in: stop the agent talking
+  chunks = [];
+  recorder = new MediaRecorder(s);
+  recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  recorder.onstop = transcribe;
+  recorder.start();
+  $("micBtn").classList.add("rec"); micStatus("🎙 Listening… speak now (stops when you pause)");
+
+  // Simple voice-activity detection on the mic level.
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const an = ctx.createAnalyser(); an.fftSize = 512;
+  ctx.createMediaStreamSource(s).connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  let spoke = false, lastLoud = performance.now(); const t0 = performance.now();
+  clearInterval(vadTimer);
+  vadTimer = setInterval(() => {
+    an.getByteTimeDomainData(buf);
+    let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+    const now = performance.now();
+    if (peak > 12) { spoke = true; lastLoud = now; }
+    const done = (spoke && now - lastLoud > 1300) || now - t0 > 15000 || (!spoke && now - t0 > 8000);
+    if (done && recorder.state === "recording") { clearInterval(vadTimer); ctx.close(); recorder.stop(); }
+    if (recorder.state !== "recording") { clearInterval(vadTimer); ctx.close().catch(() => {}); }
+  }, 100);
+}
+
+async function transcribe() {
+  $("micBtn").classList.remove("rec");
+  const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+  if (blob.size < 2000) { micStatus("Didn't hear anything — click 🎙 and speak"); return; }
+  micStatus("⏳ Recognising speech…");
+  const fd = new FormData();
+  fd.append("audio", blob, "speech." + ((recorder.mimeType || "").includes("mp4") ? "mp4" : "webm"));
+  fd.append("language", (selected && selected.language) || "Hindi");
+  try {
+    const r = await fetch("/api/stt", { method: "POST", body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.statusText);
+    micStatus();
+    if (d.text) sendText(d.text); else micStatus("Didn't catch that — click 🎙 and try again");
+  } catch (e) { micStatus(); addMsg("error", e.message); }
 }
 $("micBtn").addEventListener("click", listen);
