@@ -21,6 +21,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from .. import db
 from ..config import LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
 from .prompts import build_system_prompt
+from .router import STAGE_TOOLS, stage
 from .tools import ALL_TOOLS
 
 log = logging.getLogger("agent")
@@ -58,14 +59,19 @@ LINE_UNCLEAR = {
 
 def build_graph():
     # Multi-provider failover: Groq (fast) -> Groq small -> Gemini (overflow) ...
-    models = [_llm(m).bind_tools(ALL_TOOLS) for m in MODEL_CHAIN]
-    llm_tools = models[0].with_fallbacks(models[1:]) if len(models) > 1 else models[0]
+    # One pre-bound chain per call stage, each exposing only that stage's tools.
+    llms = [_llm(m) for m in MODEL_CHAIN]
+    chains = {}
+    for st, tools in STAGE_TOOLS.items():
+        bound = [m.bind_tools(tools) for m in llms]
+        chains[st] = bound[0].with_fallbacks(bound[1:]) if len(bound) > 1 else bound[0]
 
     def agent(state: CallState):
-        system = SystemMessage(build_system_prompt(state["call_id"]))
+        st = stage(state["call_id"])
+        system = SystemMessage(build_system_prompt(state["call_id"], st))
         t = time.time()
         try:
-            resp = llm_tools.invoke([system] + state["messages"])
+            resp = chains[st].invoke([system] + state["messages"])
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call
             log.warning("[%s] all LLMs failed after %.1fs: %s", state["call_id"], time.time() - t,
                         str(e)[:120])
@@ -74,7 +80,7 @@ def build_graph():
                            (state["call_id"],)) or {}).get("l")
             return {"messages": [AIMessage(LINE_UNCLEAR.get(lang, LINE_UNCLEAR["default"]))]}
         model = (resp.response_metadata or {}).get("model_name", "?")
-        log.info("[%s] LLM %s %.1fs tools=%s", state["call_id"], model, time.time() - t,
+        log.info("[%s] %-10s LLM %s %.1fs tools=%s", state["call_id"], st, model, time.time() - t,
                  [tc["name"] for tc in resp.tool_calls or []])
         return {"messages": [resp]}
 

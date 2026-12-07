@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Marico AI Telecalling Agent</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="dot"></span> AI Telecalling Agent <span class="muted">· General Trade</span></div>
+  <div class="topbar-right">
+    <button id="resetBtn" class="ghost" title="Reload data from Excel and clear calls/orders">Reset demo data</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- Left: retailer picker -->
+  <section class="panel" id="leftPanel">
+    <h2>Retailers</h2>
+    <input id="search" placeholder="Search name, city, language, ID…">
+    <div id="retailerList" class="list"></div>
+  </section>
+
+  <!-- Middle: the call -->
+  <section class="panel call">
+    <div class="call-head">
+      <div>
+        <div id="callTitle" class="call-title">No active call</div>
+        <div id="callMeta" class="muted small">Pick a retailer and press Call.</div>
+      </div>
+      <div class="call-actions">
+        <span id="stageBadge" class="badge">idle</span>
+        <button id="callBtn" class="primary" disabled>📞 Call</button>
+      </div>
+    </div>
+    <div id="chat" class="chat"></div>
+    <form id="composer" class="composer">
+      <input id="msg" autocomplete="off" placeholder="Reply as the retailer (Hindi / English / Hinglish)…" disabled>
+      <button id="sendBtn" class="primary" disabled>Send</button>
+    </form>
+    <div class="quick" id="quick">
+      <span class="muted small">Quick test lines:</span>
+    </div>
+  </section>
+
+  <!-- Right: live state -->
+  <section class="panel side">
+    <h2>Live order</h2>
+    <div id="cart" class="card muted">Empty</div>
+
+    <h2>Agent actions <span class="muted small">(tool calls)</span></h2>
+    <div id="events" class="events"></div>
+
+    <h2>Order record <span class="muted small">(sent to distributor)</span></h2>
+    <pre id="orderJson" class="card json muted">—</pre>
+
+    <h2>Today's outcomes</h2>
+    <div id="dash" class="card small"></div>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -22,8 +22,9 @@ structured order.
 | 7a | 07 Dec | Model setup for free tier | ✅ Done | `gemini-2.5-flash` retired for new keys → primary `gemini-3.5-flash-lite`, fallback `gemini-4-hydrogen` → `gemini-2.5-flash-lite`; shared rate limiter (14 RPM); if all models fail the agent says "line not clear, please repeat" instead of crashing |
 | 7b | 07 Dec | Free-tier latency 4–25 s/turn on Gemini | ✅ Mitigated | Google paid tier not possible (needs ₹15k UPI mandate). Added **Groq** (gpt-oss-120b, ~1–2 s) as primary with multi-provider failover |
 | 7c | 07 Dec | Prompt v2: −25% tokens, Devanagari-only Hindi, no invented facts (delivery dates), acknowledge-then-ask style; placed order auto-closes call in code | ✅ Done | Full order test: 4–7 s/turn, correct order, cross-sell once, call closed |
+| 7d | 07 Dec | **Stage router** (code, no extra LLM call): greeting → ordering → confirming; each stage gets only its tools + context | ✅ Done | `app/agent/router.py` — smaller prompt, fewer wrong tool calls; place_order not even visible before read-back |
+| 9 | 07 Dec | **Web app**: Flask API + HTML/CSS/JS UI | ✅ Done | `python -m app.server` → http://127.0.0.1:5000 — retailer list (DNC flagged), chat, quick test lines, live cart, tool-call log, order JSON, outcomes |
 | 8 | | Planner + call queue + parallel workers | ⏳ Next | |
-| 9 | | Flask server + HTML chat UI | ⏳ | |
 | 10 | | Voice: browser mic (STT) + edge-tts (TTS) | ⏳ | |
 | 11 | | AI retailer simulator + 19-scenario test runner | ⏳ | |
 | 12 | | Docs: architecture, business logic, impact, roadmap + slides | ⏳ | |
@@ -61,7 +62,9 @@ app/
   config.py    settings (model, paths)
   db.py        Excel → SQLite loader + operational tables
   services/    business logic: catalog, retailers (memory), recommend, orders, outcomes
-  agent/       LangGraph graph, prompts, tools
+  agent/       LangGraph graph, stage router, prompts, tools
+  session.py   call API (start_call / send) used by CLI, web, tests
+  server.py    Flask web server + JSON API
 outputs/orders structured order JSON files
 static/        web UI (HTML/CSS/JS)
 tests/         scenario test runner
@@ -88,6 +91,7 @@ Gemini 4 Neon/Carbon need a paid key (not used). Rate limiter per provider: `GRO
 uv venv .venv && uv pip install --python .venv/Scripts/python.exe langgraph langchain-google-genai langchain-groq flask edge-tts openpyxl python-dotenv pandas
 .venv/Scripts/python.exe -m app.db        # build data/marico.db from the Excel
 .venv/Scripts/python.exe -m app.cli R003  # chat with the agent as retailer R003 (add --debug to see tool calls)
+.venv/Scripts/python.exe -m app.server    # web app at http://127.0.0.1:5000
 ```
 
 Create `.env` in the project root:

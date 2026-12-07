@@ -1,9 +1,12 @@
-"""Builds the system prompt fresh on every turn from the database.
+"""Builds the system prompt fresh on every turn from the database, per call stage.
 
-Before identity is confirmed the prompt contains ONLY the shop name and language
-(privacy gate, scenario CS15). After confirmation it contains the call brief:
-profile, due reorders with suggested quantities, the one cross-sell, past-call
-notes, open issues, the live catalogue with stock, and the current cart.
+  greeting   -> persona + shop name/language only (privacy gate, scenario CS15)
+  ordering   -> + call brief: profile, due reorders, cross-sell, past-call memory,
+                open issues, live catalogue with stock, current cart
+  confirming -> + cart + catalogue only (order already read back)
+
+The fixed PERSONA comes first and the volatile parts last, so providers can reuse
+(cache) the identical prompt prefix across turns.
 """
 from .. import db
 from ..config import AGENT_NAME, COMPANY
@@ -27,11 +30,14 @@ FLOW
    Share NO account details before confirm_identity(true). Wrong person: apologise, end_call(WRONG_PERSON).
 2. Ask about stock, leading with due items and their last quantity ("पिछली बार 12 piece लिए थे").
 3. Add/change items with set_order_item (it overwrites quantity).
-4. When they say that's all, call get_order_summary. If it returns cross_sell_first, offer that ONE
-   item briefly; accept a no gracefully.
+4. Keep asking about due items until the retailer says they are done ("bas", "itna hi", "aur kuch
+   nahi", "that's all"). ONLY then call get_order_summary. If it returns cross_sell_first, offer
+   that ONE item briefly; accept a no gracefully.
 5. Read back EVERY line (product, pack, qty) and the total; ask "क्या main order place कर दूँ?".
 6. place_order(true) ONLY after a clear YES to that read-back ("haan", "confirm", "bhej do", "yes").
-   "Bas itna hi"/"that's all"/"nahi" are NOT a yes. Any change -> update, get_order_summary, read back again.
+   If the reply is unclear ("bas itna hi", "ok", "hmm"), ask once more: "तो क्या main यह order place
+   कर दूँ?". Use end_call(NO_ORDER) only if they clearly refuse. Any change -> update,
+   get_order_summary, read back again.
 7. After place_order succeeds the call is closed: just thank them and say goodbye.
    For every other ending call end_call(outcome, summary) first.
 
@@ -53,23 +59,43 @@ offers/market news -> log_market_insight; never force an order.
 """
 
 
-def build_system_prompt(call_id: str) -> str:
+def _catalogue(distributor_id: str) -> str:
+    lines = ["\nCATALOGUE (sku product pack Rs-price stock; unit=piece unless noted):"]
+    for c in catalog.catalogue_with_stock(distributor_id):
+        unit = "" if c["Selling_Unit"] == "piece" else f" [{c['Selling_Unit']}]"
+        lines.append(f"  {c['SKU_ID']} {c['Product_Name']} {c['Pack_Size']}{unit} Rs{c['price']:.0f} "
+                     f"{'OUT-OF-STOCK' if c['stock'] == 0 else c['stock']}")
+    return "\n".join(lines)
+
+
+def build_system_prompt(call_id: str, stage: str = "ordering") -> str:
+    """stage comes from agent.router: greeting | ordering | confirming."""
     call = db.row("SELECT * FROM calls WHERE call_id = ?", (call_id,))
     prof = retailers.profile(call["retailer_id"])
     header = (f"\nCALL CONTEXT\n- Shop: {prof['Retailer_Name']}, {prof['City']}, {prof['State']}\n"
               f"- Preferred language: {prof['Preferred_Language']}\n")
-    if not call["verified"]:
+    if stage == "greeting" or not call["verified"]:
         return PERSONA + header + ("- Identity NOT yet confirmed. You know nothing else about "
                                    "this account until confirm_identity(true).\n")
 
     rid = prof["Retailer_ID"]
-    due = [r for r in recommend.reorder_suggestions(rid) if r["suggested_qty"] > 0][:5]
-    oos = [r["name"] for r in recommend.reorder_suggestions(rid) if r["stock"] == 0]
+    cart = orders.cart(call_id)
+    cart_line = "\nCURRENT ORDER (source of truth): " + (
+        "; ".join(f"{l['sku_id']} {l['name']} x{l['qty']}" for l in cart["lines"])
+        + f"; total Rs{cart['total_inr']:.0f}" if cart["lines"] else "empty")
+
+    if stage == "confirming":
+        # Order already read back: no reorder brief / memory needed, just cart + catalogue.
+        return (PERSONA + header + "- Identity CONFIRMED.\n- STAGE: the order below was read back; "
+                "wait for the retailer's explicit yes, or apply a correction and read back again."
+                + cart_line + _catalogue(prof["Distributor_ID"]) + "\n")
+
+    suggestions = recommend.reorder_suggestions(rid)
+    due = [r for r in suggestions if r["suggested_qty"] > 0][:5]
+    oos = [r["name"] for r in suggestions if r["stock"] == 0]
     xs = recommend.cross_sell(rid)
     notes = retailers.past_calls(rid, 3)
     issues = retailers.open_issues(rid)
-    cat = catalog.catalogue_with_stock(prof["Distributor_ID"])
-    cart = orders.cart(call_id)
 
     brief = [
         "- Identity CONFIRMED.",
@@ -80,7 +106,8 @@ def build_system_prompt(call_id: str) -> str:
     ]
     for r in due:
         brief.append(f"  {r['sku_id']} {r['name']}: last {r['last_qty']}, prev {r['prev_qty']}, "
-                     f"{r['days_since']}d ago; suggest {r['suggested_qty']}; stock {r['stock']}; Rs{r['price_inr']:.0f}")
+                     f"{r['days_since']}d ago; suggest {r['suggested_qty']}; stock {r['stock']}; "
+                     f"Rs{r['price_inr']:.0f}")
     if oos:
         brief.append(f"  Usually buys but OUT OF STOCK at distributor now: {', '.join(oos)}")
     brief.append("\nCROSS-SELL (offer once, only when get_order_summary returns cross_sell_first): " + (
@@ -89,14 +116,8 @@ def build_system_prompt(call_id: str) -> str:
         "; ".join(f"[{n['created_at'][:10]}] {n['outcome']}: {n['note']}" for n in notes) or "none"))
     if issues:
         brief.append("OPEN ISSUES: " + "; ".join(f"{i['category']}: {i['details']}" for i in issues))
-    brief.append("\nCATALOGUE (sku product pack Rs-price stock; unit=piece unless noted):")
-    for c in cat:
-        unit = "" if c["Selling_Unit"] == "piece" else f" [{c['Selling_Unit']}]"
-        brief.append(f"  {c['SKU_ID']} {c['Product_Name']} {c['Pack_Size']}{unit} Rs{c['price']:.0f} "
-                     f"{'OUT-OF-STOCK' if c['stock'] == 0 else c['stock']}")
-    brief.append("\nCURRENT ORDER (source of truth): " + (
-        "; ".join(f"{l['sku_id']} {l['name']} x{l['qty']}" for l in cart["lines"])
-        + f"; total Rs{cart['total_inr']:.0f}" if cart["lines"] else "empty"))
+    brief.append(_catalogue(prof["Distributor_ID"]))
+    brief.append(cart_line)
     if call["cart_version"] != call["summary_version"] and cart["lines"]:
         brief.append("  (Order changed since last read-back: read back again before placing.)")
     return PERSONA + header + "\n".join(brief) + "\n"

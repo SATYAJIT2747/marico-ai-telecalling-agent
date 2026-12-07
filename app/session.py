@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from . import db
 from .agent.graph import get_graph
+from .agent.router import stage
 from .services import orders, retailers
 
 CALL_CONNECTED = "[Call connected. The retailer has picked up and said: \"Hello?\"]"
@@ -44,6 +45,7 @@ def _state(call_id: str, new_msgs: list) -> dict:
     order = db.row("SELECT payload FROM orders WHERE call_id = ?", (call_id,))
     return {
         "call_id": call_id,
+        "stage": "ended" if call["ended_at"] else stage(call_id),
         "cart": orders.cart(call_id),
         "verified": bool(call["verified"]),
         "ended": call["ended_at"] is not None,
