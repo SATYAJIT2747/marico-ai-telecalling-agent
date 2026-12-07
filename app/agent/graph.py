@@ -21,9 +21,9 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from .. import db
 from ..config import API_KEYS, LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
-from ..services import orders
+from ..services import catalog, orders
 from .intents import detect
-from .verify import NOTED_RX, TOTAL_RX, claims_unsaved, first_question
+from .verify import NOTED_RX, TOTAL_RX, claims_unsaved, first_question, mentioned_families, order_quantities
 from .prompts import build_system_prompt
 from .router import STAGE_TOOLS, stage
 from .tools import ALL_TOOLS
@@ -126,6 +126,14 @@ def build_graph():
     tool_specs = [sp for sp in specs if not any(x in sp for x in NO_TOOL_MODELS)]
     chains = {st: [(sp, llms[sp].bind_tools(tools)) for sp in tool_specs]
               for st, tools in STAGE_TOOLS.items()}
+
+    def _forced(model, tools):
+        try:  # correction pass: the model MUST call a tool (it cannot just talk again)
+            return model.bind_tools(tools, tool_choice="required" if "groq" in str(type(model)).lower() else "any")
+        except Exception:  # noqa: BLE001
+            return model.bind_tools(tools)
+    forced = {st: [(sp, _forced(llms[sp], tools)) for sp in tool_specs]
+              for st, tools in STAGE_TOOLS.items()}
     plain = [(sp, llms[sp]) for sp in specs]
 
     def agent(state: CallState):
@@ -160,7 +168,17 @@ def build_graph():
                 text = resp.content if isinstance(resp.content, str) else str(resp.content)
                 fix = None
                 missing = claims_unsaved(text, {l["sku_id"] for l in orders.cart(cid)["lines"]})
-                if missing:
+                asked_n = order_quantities(state["messages"][hi].content
+                                           if isinstance(state["messages"][hi].content, str) else "")
+                tried_n = sum(1 for m in state["messages"][hi:]
+                              if isinstance(m, ToolMessage) and m.name in ("set_order_item", "check_stock"))
+                if asked_n > tried_n:
+                    missing = missing or ["one of the items"]
+                    fix = (f"CORRECTION: the retailer's last message gave {asked_n} quantities but you handled "
+                           f"only {tried_n}. Call set_order_item for EACH item they asked for (use the product "
+                           "discussed in the recent conversation for '500 ml wala', '1 litre wala'), or ask "
+                           "about the one that is unclear. Do not drop any.")
+                elif missing:
                     fix = (f"CORRECTION: you said {', '.join(missing)} was noted/added, but it is NOT in "
                            "CURRENT ORDER (the database is the truth). If the retailer asked for it with a "
                            "clear pack and quantity, call set_order_item for it now; if pack or quantity is "
@@ -175,7 +193,14 @@ def build_graph():
                            "and read back from its result.")
                 if fix:
                     log.warning("[%s] verifier rejected reply (%s)", cid, fix[:40])
-                    resp = invoke_with_failover(chain, [SystemMessage(prompt + "\n" + fix)] + recent, cid)
+                    # name the concrete candidates from the recent conversation ("1 litre wala" -> P003)
+                    window = " ".join(m.content for m in recent if isinstance(m, (AIMessage, HumanMessage))
+                                      and isinstance(m.content, str))
+                    cands = sorted({sku for _, skus in mentioned_families(window) for sku in skus})
+                    if cands:
+                        fix += " Recently discussed products: " + "; ".join(
+                            f"{c} {catalog.label(catalog.get_product(c))}" for c in cands[:8]) + "."
+                    resp = invoke_with_failover(forced[st], [SystemMessage(prompt + "\n" + fix)] + recent, cid)
             # One question per turn, enforced: also drops any retailer answer the model invents.
             if not resp.tool_calls and isinstance(resp.content, str):
                 cut = first_question(resp.content)

@@ -10,7 +10,7 @@ from langgraph.prebuilt import InjectedState
 
 from .. import db
 from .intents import detect, mentions_box_without_pieces
-from .verify import mentioned_families
+from .verify import mentioned_families, norm_pack, pack_sizes
 from ..services import catalog, orders, outcomes, recommend, retailers
 
 CallId = Annotated[str, InjectedState("call_id")]
@@ -81,10 +81,28 @@ def _retailer_asked_for(messages: list, sku_id: str) -> bool:
     fams = {a for a, skus in mentioned_families(last) if p["SKU_ID"] in skus}
     if fams:
         return True
+    # Like a human rep: the product may have been named a few turns ago ("500 ml ka 20 piece"
+    # after talking about Parachute). Accept if it was discussed in the recent conversation
+    # (either side, last ~4 retailer turns) AND the retailer's latest message has a yes/number.
+    # Still blocks the real failure: adding a suggestion right after "हाँ जी, बोलिए" when the
+    # retailer has not engaged with any product yet (that greeting reply has no quantity, and
+    # the agent's suggestion alone is not enough unless the retailer answers it with yes/number).
+    if not YES_OR_NUMBER.search(last):
+        return False
+    is_fam = lambda txt: any(p["SKU_ID"] in skus for _, skus in mentioned_families(txt))  # noqa: E731
+    # (b) the agent just proposed this product and the retailer answered with yes / a number
     prev_ai = next((m.content for m in reversed(messages[:idx[-1]])
                     if isinstance(m, AIMessage) and isinstance(m.content, str) and m.content.strip()), "")
-    proposed = any(p["SKU_ID"] in skus for _, skus in mentioned_families(prev_ai))
-    return proposed and bool(YES_OR_NUMBER.search(last))
+    if is_fam(prev_ai):
+        return True
+    # (c) the retailer names the PACK ('500 ml wala', 'ek litre wala') of a product discussed in
+    # the last few turns. An old suggestion the retailer never picked up does not qualify.
+    if norm_pack(p["Pack_Size"]) in pack_sizes(last):
+        start = idx[-4] if len(idx) >= 4 else idx[1]
+        recent = " ".join(m.content for m in messages[start:idx[-1]]
+                          if isinstance(m, (AIMessage, HumanMessage)) and isinstance(m.content, str))
+        return is_fam(recent)
+    return False
 
 
 @tool
