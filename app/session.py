@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from . import db
 from .agent.graph import get_graph
+from .agent.intents import detect
 from .agent.router import stage
 from .services import orders, outcomes, retailers
 
@@ -39,7 +40,7 @@ def _text(msg) -> str:
 
 def speakable(text: str) -> str:
     """Spoken-channel hygiene: the LLM sometimes emits markdown; a phone call can't."""
-    text = re.split(r"<\||<toolcall|<function=", text)[0]  # leaked raw tool-call text, never spoken
+    text = re.split(r"<\||<tool_?call|<function=", text, flags=re.I)[0]  # leaked raw tool-call text, never spoken
     text = re.sub(r"[*_#`]+", "", text)
     text = re.sub(r"^\s*[-•]\s*", "", text, flags=re.M)
     return re.sub(r"\s*\n+\s*", " ", text).strip()
@@ -95,6 +96,9 @@ def _run(call_id: str, text: str) -> dict:
             outcomes.end_call(call_id, "DO_NOT_CALL", "Retailer asked not to be called again.")
         elif cb:
             outcomes.end_call(call_id, "CALLBACK", f"Callback requested for {cb['requested_time']}.")
+        elif not call_verified(call_id) and any(n == "WRONG_PERSON" for n, _ in detect(text)):
+            # Wrong number / not the owner: apologised but forgot end_call (CS15).
+            outcomes.end_call(call_id, "WRONG_PERSON", "Wrong number / not the retailer.")
         elif call_verified(call_id) and not orders.cart(call_id)["lines"] and GOODBYE.search(reply):
             # Polite goodbye with an empty cart, but no end_call (CS09) -> NO_ORDER.
             outcomes.end_call(call_id, "NO_ORDER", "Retailer did not want to order today.")

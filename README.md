@@ -33,6 +33,9 @@ structured order.
 | 11a | 07 Dec | Eval run 1: **14/19 pass** | ✅ Fixed causes | Failures: guessed "2 box = 12 pcs", ignored a complaint, said "noted" without calling the tool, leaked raw `<|endcall|>` tokens, plus 2 ambiguous test lines → added a **deterministic intent detector** (`app/agent/intents.py`: complaint / box unit / discount / human / DNC / busy / English → per-turn prompt hint, 0 ms, no LLM), a box-unit guard in `set_order_item`, and token sanitising |
 | 11b | 07 Dec | Live voice testing fixes | ✅ Done | Whisper STT (server) replaces browser STT; browser TTS (instant) + edge-tts fallback; 3 s end-of-speech pause with hysteresis; one male voice per call; End call / clean retailer switch; quantity-range guard ("1520" = "15-20"); **verifier** rejects replies that claim "noted"/totals without the tool; wait-and-retry on short rate limits instead of falling to a weaker model; last-6-turns history window; max_tokens + low reasoning |
 | 11c | 07 Dec | ⚠️ Free-tier lesson | ✅ Mitigated | Groq free tier = **200k tokens/day per model**; three full eval runs used it up, and the agent fell back to a model that doesn't call tools. → **multi-key rotation** (`GROQ_API_KEYS=k1,k2,...` in `.env`), no-tool models only used for greetings. Rule: run the full eval on a separate key, never right before a demo |
+| 11d | 08 Dec | Eval run 4: **11/19** → root-caused every failure | ✅ Fixed | The agent **picked quantities itself** (stock for "thoda zyada"), saved "Parachute chhoti bottle" without asking the pack, wrote tool calls **as text** (`endcall({...})`, `<tool_call>…`), ended on a "no" to the read-back, read back **and placed in the same turn**, and treated competitor news as a discount request → new code guards: **quantity must come from the retailer** (said by them, or proposed by the agent and accepted), **pack-ambiguity** guard, **place_order needs a yes after the read-back**, text tool calls converted into real ones (never spoken), close-nets for callback / DNC / no-order / wrong-person goodbyes, intents for competitor / unclear / not-interested / wrong-number, number words in 8 Indian languages |
+| 11e | 08 Dec | **Surprise-scenario suite** `python -m eval.surprise` | ✅ 13/13 | 13 situations not in the brief: remove an item, product not in catalogue, delivery date, price question, "same as last time", angry retailer, "are you a robot?" (honest AI disclosure), last-second change at confirmation, udhaar/credit, Tamil retailer, "do darjan", three items in one breath, "you suggest" |
+| 11f | 08 Dec | Final full run: **17/19** main + **13/13** surprise | ✅ 2 remaining fixed | CS13 (verifier forced a tool call the quantity guard had correctly refused → loop) and CS15 ("galat number" read as a complaint) fixed and re-verified individually (4/4 incl. regressions). Full re-run deferred: free-tier daily token budget used up |
 | 13 | | Slides + demo video | ⏳ | |
 
 ---
@@ -77,7 +80,7 @@ app/
 outputs/orders structured order JSON files
 outputs/eval   evaluation report (report.md / report.json)
 static/        web UI (HTML/CSS/JS): Live call + Campaign tabs
-eval/          19-scenario evaluation runner
+eval/          19-scenario evaluation (run_eval.py) + 13 surprise scenarios (surprise.py)
 docs/          SOLUTION.md: architecture, scale, business logic, impact, roadmap
 ```
 
@@ -105,6 +108,7 @@ uv venv .venv && uv pip install --python .venv/Scripts/python.exe langgraph lang
 .venv/Scripts/python.exe -m app.planner   # print today's prioritised call plan
 .venv/Scripts/python.exe -m app.workers --workers 3 --max-calls 6   # run calls in parallel
 .venv/Scripts/python.exe -m eval.run_eval # 19 scenarios -> outputs/eval/report.md
+.venv/Scripts/python.exe -m eval.surprise # 13 surprise scenarios -> outputs/eval/surprise_report.md
 ```
 
 Create `.env` in the project root:

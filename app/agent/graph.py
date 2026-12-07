@@ -115,7 +115,7 @@ XML_CALL = re.compile(r"<function=(\w+)>(.*?)(?:</function>|$)", re.S)
 XML_PARAM = re.compile(r"<parameter=(\w+)>\s*(.*?)\s*</parameter>", re.S)
 JSON_CALL = re.compile(r"\b(" + "|".join(sorted({n for n in _TOOL_NAMES} | {t.name for t in ALL_TOOLS}, key=len,
                                                  reverse=True)) + r")\s*\(\s*(\{.*?\})?\s*\)", re.I | re.S)
-TOOL_JUNK = re.compile(r"</?toolcall>|<function=.*?(</function>|$)|<\|.*", re.S)
+TOOL_JUNK = re.compile(r"</?tool_?call>|<function=.*?(</function>|$)|<\|.*", re.S)
 
 
 def _arg_name(tool, key: str) -> str:
@@ -138,7 +138,17 @@ def as_real_toolcall(resp: AIMessage, allowed: list) -> AIMessage:
         return resp
     name, args = None, {}
     m = XML_CALL.search(text)
-    if m:
+    hermes = re.search(r"<tool_?call>\s*(\{.*\})\s*(</tool_?call>|$)", text, re.S)
+    if hermes:  # <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+        try:
+            import json
+            obj = json.loads(hermes.group(1))
+            name, args = obj.get("name"), obj.get("arguments") or obj.get("args") or {}
+        except ValueError:
+            pass
+    if name:
+        pass
+    elif m:
         name = m.group(1)
         args = {k: _cast(v) for k, v in XML_PARAM.findall(m.group(2))}
     else:
@@ -247,7 +257,20 @@ def build_graph():
                                            if isinstance(state["messages"][hi].content, str) else "")
                 tried_n = sum(1 for m in state["messages"][hi:]
                               if isinstance(m, ToolMessage) and m.name in ("set_order_item", "check_stock"))
-                if asked_n > tried_n:
+                refused = re.findall(r'"error":\s*"([A-Z_]+)"', " ".join(
+                    m.content for m in state["messages"][hi:]
+                    if isinstance(m, ToolMessage) and m.name == "set_order_item" and isinstance(m.content, str)))
+                if refused and (missing or NOTED_RX.search(text)):
+                    fix = (f"CORRECTION: set_order_item was REFUSED ({', '.join(sorted(set(refused)))}), so "
+                           "NOTHING was saved. Do not say it is noted. Briefly tell the retailer and ask the "
+                           "one question needed (exact pieces, pack size, or to repeat).")
+                    log.warning("[%s] verifier: claim after guard refusal -> ask instead", cid)
+                    resp = invoke_with_failover(plain, [SystemMessage(prompt + "\n" + fix)] + recent, cid)
+                    missing, asked_n, tried_n = [], 0, 0
+                    fix = None
+                if refused:
+                    asked_n = 0  # a refused item counts as handled: the guard's instruction applies
+                if fix is None and asked_n > tried_n:
                     missing = missing or ["one of the items"]
                     fix = (f"CORRECTION: the retailer's last message gave {asked_n} quantities but you handled "
                            f"only {tried_n}. Call set_order_item for EACH item they asked for (use the product "
@@ -287,6 +310,11 @@ def build_graph():
                     outcomes.log_insight(cid, last.content)
                     log.info("[%s] competitor insight logged by code", cid)
                 cut = first_question(TOOL_JUNK.sub("", resp.content).strip())
+                if not cut:  # only junk / empty (e.g. '<tool_call> </tool_call>'): get a spoken reply
+                    log.warning("[%s] empty reply, asking again without tools", cid)
+                    resp = invoke_with_failover(plain, [system] + recent, cid)
+                    cut = first_question(TOOL_JUNK.sub("", resp.content if isinstance(resp.content, str)
+                                                       else "").strip()) or LINE_UNCLEAR["default"]
                 if cut != resp.content:
                     resp = resp.model_copy(update={"content": cut})
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call

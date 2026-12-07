@@ -8,6 +8,10 @@ Production: a small classifier (or the STT vendor's intent model) in place of th
 import re
 
 INTENTS = [
+    ("WRONG_PERSON", r"galat number|wrong number|owner nahi|malik nahi|main .{0,15}nahi hoon|yahan koi|"
+                     r"गलत नंबर|रॉंग नंबर|मालिक नहीं|ओनर नहीं",
+     "WRONG PERSON / wrong number: apologise, share NO account details, call confirm_identity(false) "
+     "and end_call(WRONG_PERSON)."),
     ("COMPLAINT", r"galat|kam aay|kam aaye|kam the|kam tha|damage|toota|tuta|expired|complain|shikayat|शिकायत|गलत|कम आ|टूट|wrong|missing|short",
      "The retailer is COMPLAINING about a past order/delivery. Apologise, ask the key details if "
      "missing, call escalate_to_human(category=COMPLAINT, details), tell them the team will follow "
@@ -49,6 +53,8 @@ RANGE_RX = (r"\b\d{1,3}\s*(-|–|to|se|से|ya|या|or)\s*\d{1,3}\b"        
 def detect(text: str) -> list[tuple[str, str]]:
     t = text.lower()
     hits = [(name, hint) for name, rx, hint in INTENTS if re.search(rx, t)]
+    if any(n == "WRONG_PERSON" for n, _ in hits):  # 'galat number' is not a complaint
+        hits = [h for h in hits if h[0] != "COMPLAINT"]
     if any(n == "COMPETITOR" for n, _ in hits):  # "Dabur gives 15% scheme" is news, not a request
         hits = [h for h in hits if h[0] != "DISCOUNT"]
     ranges = [m.group(0) for m in re.finditer(RANGE_RX, t)]
