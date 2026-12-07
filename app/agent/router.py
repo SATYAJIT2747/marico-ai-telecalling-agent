@@ -24,6 +24,9 @@ STAGE_TOOLS = {
     # Order read back, awaiting a yes: confirm, or correct and read back again.
     "confirming": [place_order, set_order_item, remove_order_item, check_stock,
                    get_order_summary, log_market_insight] + EXIT_TOOLS,
+    # Order placed, call still open: answer last questions, then end_call. The order is
+    # frozen (no cart tools exist in this stage).
+    "closing": [check_stock, log_market_insight, schedule_callback, escalate_to_human, end_call],
 }
 
 
@@ -32,6 +35,8 @@ def stage(call_id: str) -> str:
                (call_id,))
     if not c or not c["verified"]:
         return "greeting"
+    if db.row("SELECT 1 FROM orders WHERE call_id = ?", (call_id,)):
+        return "closing"
     has_items = db.row("SELECT 1 FROM cart_items WHERE call_id = ? LIMIT 1", (call_id,))
     if has_items and c["summary_version"] == c["cart_version"]:
         return "confirming"

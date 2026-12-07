@@ -8,8 +8,8 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 EXCEL_PATH = ROOT / "data" / "Marico_Synthetic_Data.xlsx"
-DB_PATH = ROOT / "data" / "marico.db"
-ORDERS_DIR = ROOT / "outputs" / "orders"
+DB_PATH = Path(os.getenv("MARICO_DB", ROOT / "data" / "marico.db"))  # eval uses its own copy
+ORDERS_DIR = Path(os.getenv("MARICO_ORDERS_DIR", ROOT / "outputs" / "orders"))
 
 # LLM chain, "provider:model" tried in order. A model that is rate limited (429),
 # overloaded (503) or slow (timeout) falls through to the next one immediately.

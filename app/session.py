@@ -4,6 +4,7 @@
     send(call_id, retailer_text) -> {reply, cart, ended, outcome, events}
 """
 import json
+import re
 import uuid
 from datetime import datetime
 
@@ -12,7 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from . import db
 from .agent.graph import get_graph
 from .agent.router import stage
-from .services import orders, retailers
+from .services import orders, outcomes, retailers
 
 CALL_CONNECTED = "[Call connected. The retailer has picked up and said: \"Hello?\"]"
 
@@ -26,6 +27,13 @@ def _text(msg) -> str:
     if isinstance(c, str):
         return c.strip()
     return " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in c).strip()
+
+
+def speakable(text: str) -> str:
+    """Spoken-channel hygiene: the LLM sometimes emits markdown; a phone call can't."""
+    text = re.sub(r"[*_#`]+", "", text)
+    text = re.sub(r"^\s*[-•]\s*", "", text, flags=re.M)
+    return re.sub(r"\s*\n+\s*", " ", text).strip()
 
 
 def _state(call_id: str, new_msgs: list) -> dict:
@@ -61,7 +69,14 @@ def _run(call_id: str, text: str) -> dict:
     before = len(graph.get_state(cfg).values.get("messages", [])) if graph.get_state(cfg).values else 0
     result = graph.invoke({"messages": [HumanMessage(text)], "call_id": call_id}, cfg)
     new = result["messages"][before:]
-    reply = next((_text(m) for m in reversed(new) if isinstance(m, AIMessage) and _text(m)), "")
+    reply = speakable(next((_text(m) for m in reversed(new) if isinstance(m, AIMessage) and _text(m)), ""))
+    # Safety net (code, not LLM): order placed, agent said goodbye without asking anything
+    # but forgot end_call -> close the call with the order as outcome.
+    call = db.row("SELECT ended_at FROM calls WHERE call_id = ?", (call_id,))
+    order = db.row("SELECT order_id, total_value_inr FROM orders WHERE call_id = ?", (call_id,))
+    if order and not call["ended_at"] and "?" not in reply:
+        outcomes.end_call(call_id, "ORDER_PLACED",
+                          f"Order {order['order_id']} placed, Rs{order['total_value_inr']:.0f}")
     out = _state(call_id, new)
     out["reply"] = reply
     return out
@@ -99,5 +114,5 @@ def transcript(call_id: str) -> list[dict]:
         if isinstance(m, HumanMessage) and m.content != CALL_CONNECTED:
             out.append({"role": "retailer", "text": _text(m)})
         elif isinstance(m, AIMessage) and _text(m):
-            out.append({"role": "agent", "text": _text(m)})
+            out.append({"role": "agent", "text": speakable(_text(m))})
     return out

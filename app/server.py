@@ -5,9 +5,11 @@
 import logging
 import warnings
 
-from flask import Flask, jsonify, request, send_from_directory
+import threading
 
-from . import db
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+from . import db, planner, voice, workers
 from .config import DB_PATH, ROOT
 from .session import CallError, send, start_call, transcript
 
@@ -16,6 +18,7 @@ logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(messag
 logging.getLogger("agent").setLevel(logging.INFO)
 
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
+CAMPAIGN_LOG: list[str] = []
 
 
 @app.get("/")
@@ -70,6 +73,40 @@ def dashboard():
         "insights": q("SELECT retailer_id, insight, created_at FROM market_insights ORDER BY id DESC LIMIT 20"),
         "calls": q("""SELECT outcome, COUNT(*) n FROM calls WHERE outcome IS NOT NULL GROUP BY outcome"""),
     })
+
+
+@app.post("/api/tts")
+def tts():
+    body = request.get_json(force=True)
+    text = (body.get("text") or "").strip()[:600]
+    if not text:
+        return jsonify({"error": "empty"}), 400
+    try:
+        return Response(voice.tts(text, body.get("language")), mimetype="audio/mpeg")
+    except Exception as e:
+        return jsonify({"error": f"tts failed: {e}"}), 502
+
+
+@app.post("/api/campaign/plan")
+def campaign_plan():
+    plan = planner.plan_day()
+    return jsonify({"queued": plan["queued"], "skipped": plan["skipped"]})
+
+
+@app.get("/api/campaign")
+def campaign_state():
+    return jsonify({"running": workers.is_running(), "queue": planner.queue(),
+                    "log": CAMPAIGN_LOG[-40:]})
+
+
+@app.post("/api/campaign/run")
+def campaign_run():
+    body = request.get_json(force=True) or {}
+    if workers.is_running():
+        return jsonify({"error": "campaign already running"}), 409
+    n, m = int(body.get("workers", 3)), int(body.get("max_calls", 6))
+    threading.Thread(target=workers.run_campaign, args=(n, m, CAMPAIGN_LOG.append), daemon=True).start()
+    return jsonify({"ok": True, "workers": n, "max_calls": m})
 
 
 @app.post("/api/reset")

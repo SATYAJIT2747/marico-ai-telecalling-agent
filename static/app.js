@@ -155,3 +155,87 @@ QUICK.forEach((q) => {
 });
 api("/api/retailers").then((r) => { retailers = r; renderRetailers(); });
 loadDash();
+
+// ---------- tabs ----------
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === t));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("hidden", v.id !== t.dataset.view));
+  if (t.dataset.view === "campaignView") loadCampaign();
+}));
+
+// ---------- campaign ----------
+let campTimer = null;
+async function loadCampaign() {
+  const c = await api("/api/campaign");
+  const rows = c.queue.map((q) => `<tr><td>${q.priority.toFixed(2)}</td><td><b>${q.name}</b><br><span class="muted">${q.retailer_id} · ${q.language}</span></td>
+      <td>${q.slot}</td><td class="small">${q.reason}</td><td><span class="st ${q.status}">${q.status}</span>${q.attempts > 1 ? ` ×${q.attempts}` : ""}</td><td>${q.outcome || ""}</td></tr>`).join("");
+  $("queueTable").innerHTML = `<tr><th>Priority</th><th>Retailer</th><th>Slot</th><th>Why call today</th><th>Status</th><th>Outcome</th></tr>`
+    + (rows || `<tr><td colspan="6" class="muted">Queue empty. Press "Plan today's calls".</td></tr>`);
+  $("campLog").innerHTML = c.log.map((l) => `<div class="ev">${l}</div>`).join("");
+  const by = {}; c.queue.forEach((q) => { by[q.status] = (by[q.status] || 0) + 1; });
+  $("campSum").innerHTML = Object.entries(by).map(([k, v]) => `<div class="dash-row"><span>${k}</span><b>${v}</b></div>`).join("")
+    + `<div class="dash-row"><span>Running</span><b>${c.running ? "yes" : "no"}</b></div>`;
+  $("runBtn").disabled = c.running;
+  clearTimeout(campTimer);
+  if (c.running) campTimer = setTimeout(loadCampaign, 2000); else loadDash();
+}
+$("planBtn").addEventListener("click", async () => { const r = await api("/api/campaign/plan", {}); loadCampaign(); alert(`Queued ${r.queued} calls, skipped ${r.skipped} (DNC / nothing due / cooldown).`); });
+$("runBtn").addEventListener("click", async () => {
+  try { await api("/api/campaign/run", { workers: +$("nWorkers").value, max_calls: +$("nCalls").value }); }
+  catch (e) { alert(e.message); }
+  setTimeout(loadCampaign, 500);
+});
+
+// ---------- voice: browser STT + server neural TTS + filler ----------
+const STT_LANG = { Hindi: "hi-IN", Tamil: "ta-IN", Telugu: "te-IN", Gujarati: "gu-IN", Kannada: "kn-IN",
+  Malayalam: "ml-IN", Marathi: "mr-IN", Bengali: "bn-IN", Assamese: "as-IN", Odia: "or-IN" };
+const FILLER = { Hindi: "जी, एक second...", default: "One second, please..." };
+let audio = null, fillerTimer = null;
+const voiceOn = () => $("voiceOn").checked;
+
+async function speak(text, onlyIfBusy = false) {
+  if (!voiceOn() || !text) return;
+  try {
+    const r = await fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, language: selected && selected.language }) });
+    if (!r.ok) return;
+    if (onlyIfBusy && !busy) return;  // reply already arrived: skip stale filler
+    if (audio) audio.pause();
+    audio = new Audio(URL.createObjectURL(await r.blob()));
+    await audio.play();
+    await new Promise((res) => (audio.onended = res));
+  } catch (e) { /* audio is best-effort */ }
+}
+// While the agent is thinking > 1.2 s, play a short human filler (masks LLM latency on a call).
+function startFiller() {
+  clearTimeout(fillerTimer);
+  if (!voiceOn()) return;
+  fillerTimer = setTimeout(() => speak(FILLER[selected && selected.language] || FILLER.Hindi, true), 1200);
+}
+function stopFiller() { clearTimeout(fillerTimer); }
+
+// Hook into the chat: speak each agent reply; filler while waiting.
+const _addMsg = addMsg;
+addMsg = function (role, text) {
+  const d = _addMsg(role, text);
+  if (role === "agent") { stopFiller(); speak(text).then(() => { if (voiceOn() && callId && !busy) listen(); }); }
+  return d;
+};
+const _setBusy = setBusy;
+setBusy = function (b) { _setBusy(b); $("micBtn").disabled = !(callId && !b); if (b && callId) startFiller(); else stopFiller(); };
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+function listen() {
+  if (!SR) { alert("Speech recognition needs Chrome or Edge."); return; }
+  if (rec) { rec.stop(); return; }
+  rec = new SR();
+  rec.lang = STT_LANG[selected && selected.language] || "hi-IN";
+  rec.interimResults = false; rec.maxAlternatives = 1;
+  $("micBtn").classList.add("rec");
+  rec.onresult = (e) => { const t = e.results[0][0].transcript; if (t) sendText(t); };
+  rec.onend = () => { rec = null; $("micBtn").classList.remove("rec"); };
+  rec.onerror = () => { rec = null; $("micBtn").classList.remove("rec"); };
+  rec.start();
+}
+$("micBtn").addEventListener("click", listen);

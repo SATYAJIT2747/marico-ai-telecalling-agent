@@ -9,12 +9,16 @@
 <body>
 <header class="topbar">
   <div class="brand"><span class="dot"></span> AI Telecalling Agent <span class="muted">· General Trade</span></div>
+  <nav class="tabs">
+    <button class="tab active" data-view="callView">Live call</button>
+    <button class="tab" data-view="campaignView">Campaign (planner → queue → workers)</button>
+  </nav>
   <div class="topbar-right">
     <button id="resetBtn" class="ghost" title="Reload data from Excel and clear calls/orders">Reset demo data</button>
   </div>
 </header>
 
-<main class="layout">
+<main class="layout view" id="callView">
   <!-- Left: retailer picker -->
   <section class="panel" id="leftPanel">
     <h2>Retailers</h2>
@@ -30,6 +34,7 @@
         <div id="callMeta" class="muted small">Pick a retailer and press Call.</div>
       </div>
       <div class="call-actions">
+        <label class="voice-toggle" title="Speak agent replies and use the mic"><input type="checkbox" id="voiceOn"> Voice</label>
         <span id="stageBadge" class="badge">idle</span>
         <button id="callBtn" class="primary" disabled>📞 Call</button>
       </div>
@@ -37,6 +42,7 @@
     <div id="chat" class="chat"></div>
     <form id="composer" class="composer">
       <input id="msg" autocomplete="off" placeholder="Reply as the retailer (Hindi / English / Hinglish)…" disabled>
+      <button type="button" id="micBtn" class="mic" disabled title="Hold a conversation by voice (Chrome / Edge)">🎙</button>
       <button id="sendBtn" class="primary" disabled>Send</button>
     </form>
     <div class="quick" id="quick">
@@ -57,6 +63,30 @@
 
     <h2>Today's outcomes</h2>
     <div id="dash" class="card small"></div>
+  </section>
+</main>
+
+<main class="view hidden" id="campaignView">
+  <section class="panel campaign">
+    <div class="call-head">
+      <div>
+        <div class="call-title">Today's calling campaign</div>
+        <div class="muted small">The planner scores every retailer (overdue SKUs, outlet value, callbacks; skips DNC
+          and cooldown), the queue orders calls by priority and time slot, and parallel workers call simulated
+          retailers through the same agent.</div>
+      </div>
+      <div class="call-actions">
+        <button id="planBtn">1 · Plan today's calls</button>
+        <label class="small">workers <input id="nWorkers" type="number" value="3" min="1" max="8" class="num"></label>
+        <label class="small">calls <input id="nCalls" type="number" value="6" min="1" max="50" class="num"></label>
+        <button id="runBtn" class="primary">2 · Run workers</button>
+      </div>
+    </div>
+    <div class="camp-grid">
+      <div class="camp-queue"><table id="queueTable"></table></div>
+      <div><h2>Worker log</h2><div id="campLog" class="events tall"></div>
+        <h2>Summary</h2><div id="campSum" class="card small"></div></div>
+    </div>
   </section>
 </main>
 

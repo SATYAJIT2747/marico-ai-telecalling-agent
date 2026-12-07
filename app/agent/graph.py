@@ -9,7 +9,7 @@ import logging
 import time
 from typing import Annotated, TypedDict
 
-from langchain_core.messages import AIMessage, AnyMessage, SystemMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
@@ -65,13 +65,16 @@ def build_graph():
     for st, tools in STAGE_TOOLS.items():
         bound = [m.bind_tools(tools) for m in llms]
         chains[st] = bound[0].with_fallbacks(bound[1:]) if len(bound) > 1 else bound[0]
+    plain = llms[0].with_fallbacks(llms[1:]) if len(llms) > 1 else llms[0]
 
     def agent(state: CallState):
         st = stage(state["call_id"])
+        # Opening turn (only the call-connected "Hello?" so far): no tools at all, just greet.
+        opening = sum(isinstance(m, HumanMessage) for m in state["messages"]) == 1
         system = SystemMessage(build_system_prompt(state["call_id"], st))
         t = time.time()
         try:
-            resp = chains[st].invoke([system] + state["messages"])
+            resp = (plain if opening else chains[st]).invoke([system] + state["messages"])
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call
             log.warning("[%s] all LLMs failed after %.1fs: %s", state["call_id"], time.time() - t,
                         str(e)[:120])

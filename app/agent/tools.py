@@ -3,6 +3,7 @@ rules are enforced in code. call_id is injected from graph state (never chosen b
 LLM), so one compiled graph safely serves many parallel calls."""
 from typing import Annotated
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
 
@@ -10,6 +11,18 @@ from .. import db
 from ..services import catalog, orders, outcomes, recommend, retailers
 
 CallId = Annotated[str, InjectedState("call_id")]
+Messages = Annotated[list, InjectedState("messages")]
+
+
+def _retailer_spoke_since(messages: list, tool_name: str | None) -> bool:
+    """True if the retailer said something after the last call of `tool_name` (or, with
+    None, after the call-connected 'Hello?'). Guards against the LLM acting on its own."""
+    humans = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if tool_name is None:
+        return len(humans) >= 2
+    calls = [i for i, m in enumerate(messages) if isinstance(m, AIMessage)
+             and any(tc["name"] == tool_name for tc in m.tool_calls or [])]
+    return bool(calls) and any(h > calls[-1] for h in humans)
 
 
 def _verified(call_id: str) -> bool:
@@ -32,14 +45,20 @@ def _safe(fn):
 # ---------- identity & memory ----------
 
 @tool
-def confirm_identity(is_correct_retailer: bool, call_id: CallId, note: str = "") -> dict:
+def confirm_identity(is_correct_retailer: bool, call_id: CallId, messages: Messages,
+                     note: str = "") -> dict:
     """Record whether the person on the phone is the named retailer (or authorised to order for it)."""
+    if not _retailer_spoke_since(messages, None):
+        return {"ok": False, "error": "RETAILER_HAS_NOT_ANSWERED",
+                "instruction": "They only said hello. Greet them and ask if you are speaking with the shop."}
     if not is_correct_retailer:
         return {"ok": True, "verified": False,
                 "instruction": "Apologise, do NOT share any details, and end the call with outcome WRONG_PERSON."}
     db.execute("UPDATE calls SET verified = 1 WHERE call_id = ?", (call_id,))
     return {"ok": True, "verified": True,
-            "instruction": "Identity confirmed. The retailer's account brief is now in your context."}
+            "instruction": "Identity confirmed; the account brief is now in your context. Ask about "
+                           "the first due item with its last quantity. Add NOTHING to the order "
+                           "until the retailer names the item and quantity themselves."}
 
 
 @tool
@@ -73,11 +92,19 @@ def check_stock(sku_id: str, call_id: CallId) -> dict:
 # ---------- order cart ----------
 
 @tool
-def set_order_item(sku_id: str, quantity_units: int, call_id: CallId) -> dict:
-    """Add a SKU or REPLACE its quantity, in selling units; 0 removes it. Only when SKU and qty are unambiguous."""
+def set_order_item(sku_id: str, quantity_units: int, call_id: CallId, messages: Messages) -> dict:
+    """Add a SKU or REPLACE its quantity, in selling units; 0 removes it. Only for what the
+    retailer explicitly asked for, when SKU and qty are unambiguous."""
     if not _verified(call_id):
         return NOT_VERIFIED
-    return _safe(lambda: orders.set_item(call_id, sku_id, int(quantity_units)))
+    if not _retailer_spoke_since(messages, "confirm_identity"):
+        return {"ok": False, "error": "RETAILER_HAS_NOT_ORDERED_YET",
+                "instruction": "Never add items on your own. Ask about the due item and wait for their answer."}
+    res = _safe(lambda: orders.set_item(call_id, sku_id, int(quantity_units)))
+    if res.get("ok"):
+        res["next"] = ("Acknowledge this line in a few words, then ask about the next due item or "
+                       "'aur kuch?'. Do NOT call get_order_summary until the retailer says they are done.")
+    return res
 
 
 @tool
@@ -90,7 +117,7 @@ def remove_order_item(sku_id: str, call_id: CallId) -> dict:
 
 @tool
 def get_order_summary(call_id: CallId) -> dict:
-    """Current order to READ BACK. Call after the last change and before place_order."""
+    """Current order to READ BACK. Call ONLY after the retailer said they need nothing more."""
     # Business rule enforced in code: offer the one cross-sell exactly once, before the
     # first read-back, if the retailer has ordered something and it isn't already in the cart.
     call = db.row("SELECT retailer_id, xsell_offered FROM calls WHERE call_id = ?", (call_id,))
@@ -109,18 +136,17 @@ def get_order_summary(call_id: CallId) -> dict:
 
 @tool
 def place_order(retailer_confirmed: bool, call_id: CallId) -> dict:
-    """Finalise the order after the retailer explicitly said yes to the latest read-back. Closes the call."""
+    """Finalise the order after the retailer explicitly said yes to the latest read-back."""
     if not retailer_confirmed:
         return {"ok": False, "error": "Retailer has not explicitly confirmed."}
     res = _safe(lambda: orders.place_order(call_id))
-    if res.get("ok"):  # business rule in code: a placed order closes the call with memory
+    if res.get("ok"):
         o = res["order"]
-        outcomes.end_call(call_id, "ORDER_PLACED", f"Order {o['order_id']}: " + ", ".join(
-            f"{l['product']} x{l['quantity_units']}" for l in o["lines"])
-            + f"; total Rs{o['total_order_value_inr']:.0f}")
         res = {"ok": True, "order_id": o["order_id"], "total_inr": o["total_order_value_inr"],
-               "instruction": "Order placed and call closed. Thank them and say goodbye in one "
-                              "sentence. Do not promise any delivery date."}
+               "instruction": "Order placed (it can no longer be changed). Tell them it is placed. If "
+                              "their last message also asked something, answer it now. Then thank "
+                              "them, say goodbye and call end_call(ORDER_PLACED). Never promise a "
+                              "delivery date."}
     return res
 
 
@@ -152,8 +178,8 @@ def log_market_insight(insight: str, call_id: CallId) -> dict:
 
 @tool
 def end_call(outcome: str, summary: str, call_id: CallId) -> dict:
-    """Close the call. outcome: CALLBACK, NO_ORDER, ESCALATED, COMPLAINT_LOGGED, DO_NOT_CALL,
-    WRONG_PERSON. summary: 1-2 lines saved as memory for the next call."""
+    """Close the call. outcome: ORDER_PLACED, CALLBACK, NO_ORDER, ESCALATED, COMPLAINT_LOGGED,
+    DO_NOT_CALL, WRONG_PERSON. summary: 1-2 lines saved as memory for the next call."""
     return outcomes.end_call(call_id, outcome, summary)
 
 

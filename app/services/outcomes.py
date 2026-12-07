@@ -56,9 +56,14 @@ def end_call(call_id: str, outcome: str, summary: str) -> dict:
     outcome = outcome.upper().strip()
     if outcome not in OUTCOMES:
         return {"ok": False, "error": f"outcome must be one of {sorted(OUTCOMES)}"}
+    if db.row("SELECT 1 FROM calls WHERE call_id = ? AND ended_at IS NOT NULL", (call_id,)):
+        return {"ok": True, "already_closed": True,
+                "instruction": "Call already closed. Just say a brief goodbye."}
     has_order = db.row("SELECT order_id FROM orders WHERE call_id = ?", (call_id,))
     if outcome == "ORDER_PLACED" and not has_order:
         return {"ok": False, "error": "No order was placed on this call; choose another outcome."}
+    if has_order:
+        outcome = "ORDER_PLACED"
     rid = _retailer(call_id)
     db.execute("UPDATE calls SET ended_at = ?, outcome = ?, summary = ? WHERE call_id = ?",
                (_now(), outcome, summary, call_id))

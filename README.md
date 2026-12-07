@@ -24,10 +24,13 @@ structured order.
 | 7c | 07 Dec | Prompt v2: −25% tokens, Devanagari-only Hindi, no invented facts (delivery dates), acknowledge-then-ask style; placed order auto-closes call in code | ✅ Done | Full order test: 4–7 s/turn, correct order, cross-sell once, call closed |
 | 7d | 07 Dec | **Stage router** (code, no extra LLM call): greeting → ordering → confirming; each stage gets only its tools + context | ✅ Done | `app/agent/router.py` — smaller prompt, fewer wrong tool calls; place_order not even visible before read-back |
 | 9 | 07 Dec | **Web app**: Flask API + HTML/CSS/JS UI | ✅ Done | `python -m app.server` → http://127.0.0.1:5000 — retailer list (DNC flagged), chat, quick test lines, live cart, tool-call log, order JSON, outcomes |
-| 8 | | Planner + call queue + parallel workers | ⏳ Next | |
-| 10 | | Voice: browser mic (STT) + edge-tts (TTS) | ⏳ | |
-| 11 | | AI retailer simulator + 19-scenario test runner | ⏳ | |
-| 12 | | Docs: architecture, business logic, impact, roadmap + slides | ⏳ | |
+| 9a | 07 Dec | Bug fixes from manual testing | ✅ Done | Question asked together with "yes" was ignored (order auto-closed the call) → new **closing** stage: order frozen, agent answers last questions, then ends; a yes + question is answered before placing. Markdown read-backs stripped for voice. One language per turn. `end_call` idempotent |
+| 9b | 07 Dec | **Code guards** found by the eval | ✅ Done | Agent closed a call as WRONG_PERSON on the first "Hello?" and once added an item the retailer never asked for → opening turn has no tools; `confirm_identity`/`set_order_item` refuse until the retailer has actually spoken |
+| 8 | 07 Dec | **Planner + call queue + parallel workers** | ✅ Done | `python -m app.planner`, `python -m app.workers --workers 3 --max-calls 6`; priority = urgency + value + follow-up, DNC/cooldown/not-due skipped, atomic claim, retry ≤ 3; simulated retailer personas; **Campaign** tab in the web app |
+| 10 | 07 Dec | **Voice** | ✅ Done | Browser mic STT (Chrome/Edge, retailer's language), edge-tts Indian neural voices picked by script (hi/ta/te/gu/kn/ml/bn/mr/en), "जी, एक second..." filler when the LLM is slow, hands-free turn-taking. No free Odia voice (roadmap) |
+| 11 | 07 Dec | **19-scenario evaluation runner** | ✅ Done | `python -m eval.run_eval` → `outputs/eval/report.md`; fresh DB per scenario, graded by DB state |
+| 12 | 07 Dec | Solution doc: architecture, 5-lakh scale maths, business logic, impact, roadmap | ✅ Done | [docs/SOLUTION.md](docs/SOLUTION.md) |
+| 13 | | Slides + demo video | ⏳ | |
 
 ---
 
@@ -63,12 +66,16 @@ app/
   db.py        Excel → SQLite loader + operational tables
   services/    business logic: catalog, retailers (memory), recommend, orders, outcomes
   agent/       LangGraph graph, stage router, prompts, tools
-  session.py   call API (start_call / send) used by CLI, web, tests
+  session.py   call API (start_call / send) used by CLI, web, workers, eval
+  planner.py   who to call today, when, why (priority queue)
+  workers.py   parallel call workers + simulated retailers
+  voice.py     TTS (edge-tts, voice chosen by script)
   server.py    Flask web server + JSON API
 outputs/orders structured order JSON files
-static/        web UI (HTML/CSS/JS)
-tests/         scenario test runner
-docs/          architecture & business documents
+outputs/eval   evaluation report (report.md / report.json)
+static/        web UI (HTML/CSS/JS): Live call + Campaign tabs
+eval/          19-scenario evaluation runner
+docs/          SOLUTION.md: architecture, scale, business logic, impact, roadmap
 ```
 
 ## 🤖 Model & rate limits
@@ -85,13 +92,16 @@ Multi-provider failover chain (`MODEL_CHAIN` in `.env` / `app/config.py`), tried
 One LLM call ≈ 2,000 tokens, so Groq alone handles ~2 turns/min per model; overflow goes to Gemini.
 Gemini 4 Neon/Carbon need a paid key (not used). Rate limiter per provider: `GROQ_RPM`, `GOOGLE_RPM`.
 
-## ▶️ How to run (so far)
+## ▶️ How to run
 
 ```bash
 uv venv .venv && uv pip install --python .venv/Scripts/python.exe langgraph langchain-google-genai langchain-groq flask edge-tts openpyxl python-dotenv pandas
 .venv/Scripts/python.exe -m app.db        # build data/marico.db from the Excel
 .venv/Scripts/python.exe -m app.cli R003  # chat with the agent as retailer R003 (add --debug to see tool calls)
-.venv/Scripts/python.exe -m app.server    # web app at http://127.0.0.1:5000
+.venv/Scripts/python.exe -m app.server    # web app at http://127.0.0.1:5000 (tick "Voice" for mic + speech)
+.venv/Scripts/python.exe -m app.planner   # print today's prioritised call plan
+.venv/Scripts/python.exe -m app.workers --workers 3 --max-calls 6   # run calls in parallel
+.venv/Scripts/python.exe -m eval.run_eval # 19 scenarios -> outputs/eval/report.md
 ```
 
 Create `.env` in the project root:
