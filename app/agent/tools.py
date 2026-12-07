@@ -33,8 +33,7 @@ def _safe(fn):
 
 @tool
 def confirm_identity(is_correct_retailer: bool, call_id: CallId, note: str = "") -> dict:
-    """Record whether the person on the phone is the intended retailer/shop owner (or someone
-    authorised to order for that shop). Call this as soon as they confirm or deny."""
+    """Record whether the person on the phone is the named retailer (or authorised to order for it)."""
     if not is_correct_retailer:
         return {"ok": True, "verified": False,
                 "instruction": "Apologise, do NOT share any details, and end the call with outcome WRONG_PERSON."}
@@ -45,7 +44,7 @@ def confirm_identity(is_correct_retailer: bool, call_id: CallId, note: str = "")
 
 @tool
 def get_purchase_history(call_id: CallId) -> dict:
-    """Full SKU-level purchase history for this retailer with suggested reorder quantities."""
+    """Full purchase history with suggested reorder quantities."""
     if not _verified(call_id):
         return NOT_VERIFIED
     rid = db.row("SELECT retailer_id FROM calls WHERE call_id = ?", (call_id,))["retailer_id"]
@@ -56,8 +55,7 @@ def get_purchase_history(call_id: CallId) -> dict:
 
 @tool
 def check_stock(sku_id: str, call_id: CallId) -> dict:
-    """Live stock and price of one SKU at this retailer's distributor, with in-stock
-    alternatives if it is unavailable."""
+    """Live stock + price of one SKU at the retailer's distributor (with alternatives if out of stock)."""
     c = db.row("""SELECT m.Distributor_ID d FROM calls c JOIN retailer_master m
                   ON m.Retailer_ID = c.retailer_id WHERE c.call_id = ?""", (call_id,))
     p = catalog.get_product(sku_id)
@@ -76,10 +74,7 @@ def check_stock(sku_id: str, call_id: CallId) -> dict:
 
 @tool
 def set_order_item(sku_id: str, quantity_units: int, call_id: CallId) -> dict:
-    """Add a SKU to the order or REPLACE its quantity (use this for changes like
-    'make it 15 instead of 10'). quantity_units is in selling units (pieces / packs /
-    sachets). quantity_units = 0 removes the item. Only call when SKU and exact quantity
-    are both unambiguous."""
+    """Add a SKU or REPLACE its quantity, in selling units; 0 removes it. Only when SKU and qty are unambiguous."""
     if not _verified(call_id):
         return NOT_VERIFIED
     return _safe(lambda: orders.set_item(call_id, sku_id, int(quantity_units)))
@@ -95,8 +90,7 @@ def remove_order_item(sku_id: str, call_id: CallId) -> dict:
 
 @tool
 def get_order_summary(call_id: CallId) -> dict:
-    """Get the current order (lines + total value) to READ BACK to the retailer.
-    Must be called after the last change and before place_order."""
+    """Current order to READ BACK. Call after the last change and before place_order."""
     # Business rule enforced in code: offer the one cross-sell exactly once, before the
     # first read-back, if the retailer has ordered something and it isn't already in the cart.
     call = db.row("SELECT retailer_id, xsell_offered FROM calls WHERE call_id = ?", (call_id,))
@@ -115,47 +109,51 @@ def get_order_summary(call_id: CallId) -> dict:
 
 @tool
 def place_order(retailer_confirmed: bool, call_id: CallId) -> dict:
-    """Finalise the order. Only call after you read back the latest summary AND the retailer
-    explicitly said yes to that exact summary."""
+    """Finalise the order after the retailer explicitly said yes to the latest read-back. Closes the call."""
     if not retailer_confirmed:
         return {"ok": False, "error": "Retailer has not explicitly confirmed."}
-    return _safe(lambda: orders.place_order(call_id))
+    res = _safe(lambda: orders.place_order(call_id))
+    if res.get("ok"):  # business rule in code: a placed order closes the call with memory
+        o = res["order"]
+        outcomes.end_call(call_id, "ORDER_PLACED", f"Order {o['order_id']}: " + ", ".join(
+            f"{l['product']} x{l['quantity_units']}" for l in o["lines"])
+            + f"; total Rs{o['total_order_value_inr']:.0f}")
+        res = {"ok": True, "order_id": o["order_id"], "total_inr": o["total_order_value_inr"],
+               "instruction": "Order placed and call closed. Thank them and say goodbye in one "
+                              "sentence. Do not promise any delivery date."}
+    return res
 
 
 # ---------- exceptions & outcomes ----------
 
 @tool
 def schedule_callback(requested_time: str, reason: str, call_id: CallId) -> dict:
-    """Create a callback task, e.g. retailer is busy and asks to be called after 5 PM."""
+    """Create a callback task at the retailer's requested time."""
     return outcomes.schedule_callback(call_id, requested_time, reason)
 
 
 @tool
 def escalate_to_human(category: str, details: str, call_id: CallId) -> dict:
-    """Hand over to a human sales representative. category: HUMAN_REQUEST, COMPLAINT,
-    DISCOUNT_REQUEST, PRODUCT_QUERY, OTHER. Use for complaints about past orders, explicit
-    requests for a person, or questions you cannot answer from the data."""
+    """Hand over to a human rep. category: HUMAN_REQUEST, COMPLAINT, DISCOUNT_REQUEST, PRODUCT_QUERY, OTHER."""
     return outcomes.escalate(call_id, category, details)
 
 
 @tool
 def mark_do_not_call(reason: str, call_id: CallId) -> dict:
-    """Retailer asked not to be called again. Records the do-not-call flag."""
+    """Retailer asked not to be called again."""
     return outcomes.mark_dnc(call_id, reason)
 
 
 @tool
 def log_market_insight(insight: str, call_id: CallId) -> dict:
-    """Save useful market intelligence the retailer mentions (competitor promotions,
-    demand trends, new products customers ask for)."""
+    """Save market intelligence (competitor offers, demand trends)."""
     return outcomes.log_insight(call_id, insight)
 
 
 @tool
 def end_call(outcome: str, summary: str, call_id: CallId) -> dict:
-    """Close the call. outcome: ORDER_PLACED, CALLBACK, NO_ORDER, ESCALATED,
-    COMPLAINT_LOGGED, DO_NOT_CALL, WRONG_PERSON. summary: 1-2 lines for the next caller
-    (this becomes the retailer's call memory)."""
+    """Close the call. outcome: CALLBACK, NO_ORDER, ESCALATED, COMPLAINT_LOGGED, DO_NOT_CALL,
+    WRONG_PERSON. summary: 1-2 lines saved as memory for the next call."""
     return outcomes.end_call(call_id, outcome, summary)
 
 

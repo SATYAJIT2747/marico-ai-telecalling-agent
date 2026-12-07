@@ -12,17 +12,19 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import AIMessage, AnyMessage, SystemMessage
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from .. import db
-from ..config import FALLBACK_MODELS, LLM_RPM, LLM_TIMEOUT_S, MODEL_NAME, TEMPERATURE
+from ..config import LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
 from .prompts import build_system_prompt
 from .tools import ALL_TOOLS
 
 log = logging.getLogger("agent")
+logging.getLogger("langchain_google_genai").setLevel(logging.ERROR)
 
 
 class CallState(TypedDict):
@@ -30,15 +32,22 @@ class CallState(TypedDict):
     call_id: str
 
 
-# One limiter for the whole process: every call and every parallel worker shares the
-# same request budget (token bucket). Production: a distributed limiter (e.g. Redis).
-RATE_LIMITER = InMemoryRateLimiter(requests_per_second=LLM_RPM / 60, check_every_n_seconds=0.1,
-                                   max_bucket_size=3)
+# One token-bucket limiter per provider for the whole process: every call and every
+# parallel worker shares the same request budget. Production: a distributed limiter (Redis).
+RATE_LIMITERS = {p: InMemoryRateLimiter(requests_per_second=rpm / 60, check_every_n_seconds=0.1,
+                                        max_bucket_size=3)
+                 for p, rpm in PROVIDER_RPM.items()}
 
 
-def _llm(model: str):
-    return ChatGoogleGenerativeAI(model=model, temperature=TEMPERATURE, max_retries=1,
-                                  timeout=LLM_TIMEOUT_S, rate_limiter=RATE_LIMITER)
+def _llm(spec: str):
+    """spec = 'provider:model'. No client-side retries: on 429/503 we fail over to the
+    next model in the chain instead of waiting."""
+    provider, model = spec.split(":", 1)
+    if provider == "groq":
+        return ChatGroq(model=model, temperature=TEMPERATURE, max_retries=0,
+                        timeout=LLM_TIMEOUT_S, rate_limiter=RATE_LIMITERS["groq"])
+    return ChatGoogleGenerativeAI(model=model, max_retries=0, timeout=LLM_TIMEOUT_S,
+                                  rate_limiter=RATE_LIMITERS["google"])
 
 
 LINE_UNCLEAR = {
@@ -48,10 +57,9 @@ LINE_UNCLEAR = {
 
 
 def build_graph():
-    primary = _llm(MODEL_NAME).bind_tools(ALL_TOOLS)
-    # Chain: primary -> other free models -> primary again (acts as one more retry).
-    chain = [_llm(m).bind_tools(ALL_TOOLS) for m in FALLBACK_MODELS + [MODEL_NAME]]
-    llm_tools = primary.with_fallbacks(chain)
+    # Multi-provider failover: Groq (fast) -> Groq small -> Gemini (overflow) ...
+    models = [_llm(m).bind_tools(ALL_TOOLS) for m in MODEL_CHAIN]
+    llm_tools = models[0].with_fallbacks(models[1:]) if len(models) > 1 else models[0]
 
     def agent(state: CallState):
         system = SystemMessage(build_system_prompt(state["call_id"]))
