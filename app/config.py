@@ -23,6 +23,16 @@ MODEL_CHAIN = [m.strip() for m in os.getenv(
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.3"))
 LLM_TIMEOUT_S = float(os.getenv("LLM_TIMEOUT_S", "12"))
 # Client-side request limiter per provider, shared by all calls/workers.
+def _keys(multi: str, single: str) -> list[str]:
+    """Several free-tier keys may be given comma-separated (GROQ_API_KEYS=k1,k2): each key has
+    its own daily/per-minute budget, and the agent rotates to the next key when one runs dry."""
+    raw = os.getenv(multi) or os.getenv(single) or ""
+    return [k.strip() for k in raw.split(",") if k.strip()]
+
+
+API_KEYS = {"groq": _keys("GROQ_API_KEYS", "GROQ_API_KEY"),
+            "google": _keys("GOOGLE_API_KEYS", "GOOGLE_API_KEY")}
+
 PROVIDER_RPM = {"groq": float(os.getenv("GROQ_RPM", "30")),
                 "google": float(os.getenv("GOOGLE_RPM", "14"))}
 

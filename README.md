@@ -31,6 +31,8 @@ structured order.
 | 11 | 07 Dec | **19-scenario evaluation runner** | ✅ Done | `python -m eval.run_eval` → `outputs/eval/report.md`; fresh DB per scenario, graded by DB state |
 | 12 | 07 Dec | Solution doc: architecture, 5-lakh scale maths, business logic, impact, roadmap | ✅ Done | [docs/SOLUTION.md](docs/SOLUTION.md) |
 | 11a | 07 Dec | Eval run 1: **14/19 pass** | ✅ Fixed causes | Failures: guessed "2 box = 12 pcs", ignored a complaint, said "noted" without calling the tool, leaked raw `<|endcall|>` tokens, plus 2 ambiguous test lines → added a **deterministic intent detector** (`app/agent/intents.py`: complaint / box unit / discount / human / DNC / busy / English → per-turn prompt hint, 0 ms, no LLM), a box-unit guard in `set_order_item`, and token sanitising |
+| 11b | 07 Dec | Live voice testing fixes | ✅ Done | Whisper STT (server) replaces browser STT; browser TTS (instant) + edge-tts fallback; 3 s end-of-speech pause with hysteresis; one male voice per call; End call / clean retailer switch; quantity-range guard ("1520" = "15-20"); **verifier** rejects replies that claim "noted"/totals without the tool; wait-and-retry on short rate limits instead of falling to a weaker model; last-6-turns history window; max_tokens + low reasoning |
+| 11c | 07 Dec | ⚠️ Free-tier lesson | ✅ Mitigated | Groq free tier = **200k tokens/day per model**; three full eval runs used it up, and the agent fell back to a model that doesn't call tools. → **multi-key rotation** (`GROQ_API_KEYS=k1,k2,...` in `.env`), no-tool models only used for greetings. Rule: run the full eval on a separate key, never right before a demo |
 | 13 | | Slides + demo video | ⏳ | |
 
 ---
@@ -109,4 +111,6 @@ Create `.env` in the project root:
 ```
 GOOGLE_API_KEY=your_key_here
 GROQ_API_KEY=your_key_here
+# optional: several free keys, rotated automatically when one runs out
+# GROQ_API_KEYS=key1,key2,key3
 ```

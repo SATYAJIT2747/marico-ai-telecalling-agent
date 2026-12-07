@@ -6,10 +6,11 @@ One compiled graph serves every call; each call is a separate thread (thread_id 
 call_id) in the checkpointer, and call_id is injected into tools from state.
 """
 import logging
+import re
 import time
 from typing import Annotated, TypedDict
 
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
@@ -19,7 +20,7 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from .. import db
-from ..config import LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
+from ..config import API_KEYS, LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
 from .intents import detect
 from .prompts import build_system_prompt
 from .router import STAGE_TOOLS, stage
@@ -36,26 +37,65 @@ class CallState(TypedDict):
 
 # One token-bucket limiter per provider for the whole process: every call and every
 # parallel worker shares the same request budget. Production: a distributed limiter (Redis).
-RATE_LIMITERS = {p: InMemoryRateLimiter(requests_per_second=rpm / 60, check_every_n_seconds=0.1,
-                                        max_bucket_size=3)
-                 for p, rpm in PROVIDER_RPM.items()}
+# One limiter per (provider, key): each free key has its own request budget.
+RATE_LIMITERS = {(p, i): InMemoryRateLimiter(requests_per_second=rpm / 60, check_every_n_seconds=0.1,
+                                             max_bucket_size=3)
+                 for p, rpm in PROVIDER_RPM.items() for i in range(max(1, len(API_KEYS[p])))}
 
 
-def _llm(spec: str):
-    """spec = 'provider:model'. No client-side retries: on 429/503 we fail over to the
-    next model in the chain instead of waiting."""
+def _llm(spec: str, key_idx: int = 0):
+    """spec = 'provider:model'. No client-side retries: the failover loop decides whether
+    to wait (short per-minute reset) or move to the next model/key."""
     provider, model = spec.split(":", 1)
+    keys = API_KEYS[provider]
+    key = keys[key_idx] if keys else None
+    limiter = RATE_LIMITERS[(provider, key_idx)]
     if provider == "groq":
         # max_tokens matters on Groq: the per-minute token budget counts input + RESERVED output,
         # so an uncapped request can blow the 8k/min budget on its own. Replies are 1-2 sentences.
         extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
         return ChatGroq(model=model, temperature=TEMPERATURE, max_retries=0, max_tokens=700,
-                        timeout=LLM_TIMEOUT_S, rate_limiter=RATE_LIMITERS["groq"], **extra)
+                        timeout=LLM_TIMEOUT_S, rate_limiter=limiter, api_key=key, **extra)
     return ChatGoogleGenerativeAI(model=model, max_retries=0, timeout=LLM_TIMEOUT_S,
-                                  rate_limiter=RATE_LIMITERS["google"])
+                                  rate_limiter=limiter, google_api_key=key)
 
 
-KEEP_TURNS = 4
+KEEP_TURNS = 6
+# Models that reliably CALL TOOLS. A model that only *talks* about saving an order is worse
+# than a short wait (qwen said "noted" for 10 items and saved none), so it is greeting-only.
+NO_TOOL_MODELS = ("qwen",)
+
+
+def _retry_after(err: Exception) -> float | None:
+    """Groq 429s say 'Please try again in 1.23s' (or '2m3.4s')."""
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(err))
+    if not m:
+        return None
+    return int(m.group(1) or 0) * 60 + float(m.group(2))
+
+
+def invoke_with_failover(models: list, msgs: list, call_id: str, max_wait: float = 7.0):
+    """Try each model in order. On a per-minute rate limit with a short reset, WAIT and retry
+    the same (better) model once instead of dropping to a weaker one."""
+    last = None
+    for name, m in models:
+        for attempt in range(2):
+            try:
+                return m.invoke(msgs)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                wait = _retry_after(e)
+                if attempt == 0 and wait is not None and wait <= max_wait:
+                    log.info("[%s] %s rate-limited, waiting %.1fs", call_id, name, wait)
+                    time.sleep(wait + 0.3)
+                    continue
+                break
+    raise last
+
+
+# Verifier: the reply claims an action that the tools did not perform this turn.
+NOTED_RX = re.compile(r"नोट|noted|note kar|add kar|added|जोड़ (दिया|दिए|लिया|लिए)", re.I)
+TOTAL_RX = re.compile(r"total|टोटल|कुल", re.I)
 
 
 def recent_turns(messages: list, keep: int = KEEP_TURNS) -> list:
@@ -76,12 +116,18 @@ LINE_UNCLEAR = {
 def build_graph():
     # Multi-provider failover: Groq (fast) -> Groq small -> Gemini (overflow) ...
     # One pre-bound chain per call stage, each exposing only that stage's tools.
-    llms = [_llm(m) for m in MODEL_CHAIN]
-    chains = {}
-    for st, tools in STAGE_TOOLS.items():
-        bound = [m.bind_tools(tools) for m in llms]
-        chains[st] = bound[0].with_fallbacks(bound[1:]) if len(bound) > 1 else bound[0]
-    plain = llms[0].with_fallbacks(llms[1:]) if len(llms) > 1 else llms[0]
+    # Expand the chain over all keys: model A on key1, key2, ... then model B on key1, key2 ...
+    specs, llms = [], {}
+    for sp in dict.fromkeys(MODEL_CHAIN):
+        n = max(1, len(API_KEYS[sp.split(":", 1)[0]]))
+        for i in range(n):
+            name = sp if n == 1 else f"{sp}#key{i + 1}"
+            specs.append(name)
+            llms[name] = _llm(sp, i)
+    tool_specs = [sp for sp in specs if not any(x in sp for x in NO_TOOL_MODELS)]
+    chains = {st: [(sp, llms[sp].bind_tools(tools)) for sp in tool_specs]
+              for st, tools in STAGE_TOOLS.items()}
+    plain = [(sp, llms[sp]) for sp in specs]
 
     def agent(state: CallState):
         st = stage(state["call_id"])
@@ -97,23 +143,39 @@ def build_graph():
         t = time.time()
         chain = plain if opening else chains[st]
         recent = recent_turns(state["messages"])
+        cid = state["call_id"]
         try:
             try:
-                resp = chain.invoke([system] + recent)
+                resp = invoke_with_failover(chain, [system] + recent, cid)
             except Exception as e:
-                # All models rate-limited: per-minute budgets refill within seconds, so one short
-                # wait + retry beats telling the retailer "line unclear".
                 if "429" not in str(e) and "rate limit" not in str(e).lower():
                     raise
-                log.warning("[%s] all models rate-limited, retrying in 4s", state["call_id"])
+                log.warning("[%s] all models rate-limited, retrying in 4s", cid)
                 time.sleep(4)
-                resp = chain.invoke([system] + recent)
+                resp = invoke_with_failover(chain, [system] + recent, cid)
+
+            # Verifier (code): reject a reply that claims an action no tool performed this turn.
+            if not opening and not resp.tool_calls and st in ("ordering", "confirming"):
+                hi = max(i for i, m in enumerate(state["messages"]) if isinstance(m, HumanMessage))
+                done = {m.name for m in state["messages"][hi:] if isinstance(m, ToolMessage)}
+                text = resp.content if isinstance(resp.content, str) else str(resp.content)
+                fix = None
+                if NOTED_RX.search(text) and "set_order_item" not in done:
+                    fix = ("CORRECTION: you said items were noted/added but you did NOT call set_order_item, "
+                           "so NOTHING was saved. Call set_order_item now for every item and quantity the "
+                           "retailer clearly asked for (one call per SKU). If a pack size or quantity is "
+                           "unclear, ask instead.")
+                elif TOTAL_RX.search(text) and not done & {"get_order_summary", "set_order_item"}:
+                    fix = ("CORRECTION: never calculate or state totals yourself. Call get_order_summary "
+                           "and read back from its result.")
+                if fix:
+                    log.warning("[%s] verifier rejected reply (%s)", cid, fix[:40])
+                    resp = invoke_with_failover(chain, [SystemMessage(prompt + "\n" + fix)] + recent, cid)
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call
-            log.warning("[%s] all LLMs failed after %.1fs: %s", state["call_id"], time.time() - t,
-                        str(e)[:120])
+            log.warning("[%s] all LLMs failed after %.1fs: %s", cid, time.time() - t, str(e)[:120])
             lang = (db.row("""SELECT m.Preferred_Language l FROM calls c JOIN retailer_master m
                               ON m.Retailer_ID = c.retailer_id WHERE c.call_id = ?""",
-                           (state["call_id"],)) or {}).get("l")
+                           (cid,)) or {}).get("l")
             return {"messages": [AIMessage(LINE_UNCLEAR.get(lang, LINE_UNCLEAR["default"]))]}
         model = (resp.response_metadata or {}).get("model_name", "?")
         log.info("[%s] %-10s LLM %s %.1fs tools=%s intents=%s", state["call_id"], st, model,
