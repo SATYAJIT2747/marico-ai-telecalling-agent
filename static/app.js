@@ -349,7 +349,8 @@ async function listen() {
     an.getByteTimeDomainData(buf);
     let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
     const now = performance.now();
-    if (peak > 18) { loudFrames++; if (loudFrames >= 3) spoke = true; lastLoud = now; }
+    // hysteresis: a clear voice (>18) starts the turn; once talking, even soft speech (>7) counts
+    if (peak > (spoke ? 7 : 18)) { loudFrames++; if (loudFrames >= 3) spoke = true; lastLoud = now; }
     const done = (spoke && now - lastLoud > SILENCE_MS) || now - t0 > 30000 || (!spoke && now - t0 > 8000);
     if (done && recorder.state === "recording") { clearInterval(vadTimer); ctx.close(); recorder.stop(); }
     if (recorder.state !== "recording") { clearInterval(vadTimer); ctx.close().catch(() => {}); }

@@ -46,10 +46,25 @@ def _llm(spec: str):
     next model in the chain instead of waiting."""
     provider, model = spec.split(":", 1)
     if provider == "groq":
-        return ChatGroq(model=model, temperature=TEMPERATURE, max_retries=0,
-                        timeout=LLM_TIMEOUT_S, rate_limiter=RATE_LIMITERS["groq"])
+        # max_tokens matters on Groq: the per-minute token budget counts input + RESERVED output,
+        # so an uncapped request can blow the 8k/min budget on its own. Replies are 1-2 sentences.
+        extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
+        return ChatGroq(model=model, temperature=TEMPERATURE, max_retries=0, max_tokens=700,
+                        timeout=LLM_TIMEOUT_S, rate_limiter=RATE_LIMITERS["groq"], **extra)
     return ChatGoogleGenerativeAI(model=model, max_retries=0, timeout=LLM_TIMEOUT_S,
                                   rate_limiter=RATE_LIMITERS["google"])
+
+
+KEEP_TURNS = 4
+
+
+def recent_turns(messages: list, keep: int = KEEP_TURNS) -> list:
+    """Short-term memory window: only the last `keep` retailer turns (and everything after
+    them) go to the LLM. Safe because the order, identity and outcomes live in the DB and
+    are re-injected into the system prompt every turn. Cutting at a HumanMessage keeps
+    tool calls and their results paired. Keeps tokens per call flat in long calls."""
+    humans = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    return messages[humans[-keep]:] if len(humans) > keep else messages
 
 
 LINE_UNCLEAR = {
@@ -81,9 +96,10 @@ def build_graph():
         system = SystemMessage(prompt)
         t = time.time()
         chain = plain if opening else chains[st]
+        recent = recent_turns(state["messages"])
         try:
             try:
-                resp = chain.invoke([system] + state["messages"])
+                resp = chain.invoke([system] + recent)
             except Exception as e:
                 # All models rate-limited: per-minute budgets refill within seconds, so one short
                 # wait + retry beats telling the retailer "line unclear".
@@ -91,7 +107,7 @@ def build_graph():
                     raise
                 log.warning("[%s] all models rate-limited, retrying in 4s", state["call_id"])
                 time.sleep(4)
-                resp = chain.invoke([system] + state["messages"])
+                resp = chain.invoke([system] + recent)
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call
             log.warning("[%s] all LLMs failed after %.1fs: %s", state["call_id"], time.time() - t,
                         str(e)[:120])
