@@ -1,6 +1,7 @@
 """Tools the LLM can call. Each is a thin wrapper over app.services, so all business
 rules are enforced in code. call_id is injected from graph state (never chosen by the
 LLM), so one compiled graph safely serves many parallel calls."""
+import re
 from typing import Annotated
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -9,6 +10,7 @@ from langgraph.prebuilt import InjectedState
 
 from .. import db
 from .intents import detect, mentions_box_without_pieces
+from .verify import mentioned_families
 from ..services import catalog, orders, outcomes, recommend, retailers
 
 CallId = Annotated[str, InjectedState("call_id")]
@@ -62,6 +64,29 @@ def confirm_identity(is_correct_retailer: bool, call_id: CallId, messages: Messa
                            "until the retailer names the item and quantity themselves."}
 
 
+YES_OR_NUMBER = re.compile(r"\d|haan|han\b|ha\b|yes|ok|theek|thik|wahi|same|bhej|हाँ|हां|हा\b|ठीक|वही|भेज|"
+                           r"ek|do|teen|char|paanch|das|bees|एक|दो|तीन|चार|पांच|पाँच|दस|बीस|पंद्रह|पचास", re.I)
+
+
+def _retailer_asked_for(messages: list, sku_id: str) -> bool:
+    """The product must come from the retailer: named in their latest message, OR proposed by
+    the agent in its previous message and accepted with a yes / a number."""
+    p = catalog.get_product(sku_id)
+    if not p:
+        return True  # unknown SKU: set_item will reject it anyway
+    idx = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if len(idx) < 2:
+        return False  # only the call-connected "Hello?"
+    last = messages[idx[-1]].content if isinstance(messages[idx[-1]].content, str) else ""
+    fams = {a for a, skus in mentioned_families(last) if p["SKU_ID"] in skus}
+    if fams:
+        return True
+    prev_ai = next((m.content for m in reversed(messages[:idx[-1]])
+                    if isinstance(m, AIMessage) and isinstance(m.content, str) and m.content.strip()), "")
+    proposed = any(p["SKU_ID"] in skus for _, skus in mentioned_families(prev_ai))
+    return proposed and bool(YES_OR_NUMBER.search(last))
+
+
 @tool
 def get_purchase_history(call_id: CallId) -> dict:
     """Full purchase history with suggested reorder quantities."""
@@ -98,9 +123,10 @@ def set_order_item(sku_id: str, quantity_units: int, call_id: CallId, messages: 
     retailer explicitly asked for, when SKU and qty are unambiguous."""
     if not _verified(call_id):
         return NOT_VERIFIED
-    if not _retailer_spoke_since(messages, "confirm_identity"):
-        return {"ok": False, "error": "RETAILER_HAS_NOT_ORDERED_YET",
-                "instruction": "Never add items on your own. Ask about the due item and wait for their answer."}
+    if not _retailer_asked_for(messages, sku_id):
+        return {"ok": False, "error": "RETAILER_HAS_NOT_ASKED_FOR_THIS",
+                "instruction": "Never add items on your own. Only add what the retailer named, or what "
+                               "you proposed and they accepted with a yes or a number. Ask them first."}
     last = next((m.content for m in reversed(messages) if isinstance(m, HumanMessage)), "")
     if isinstance(last, str) and any(n == "QTY_RANGE" for n, _ in detect(last)):
         return {"ok": False, "error": "QUANTITY_IS_A_RANGE",
@@ -135,11 +161,14 @@ def get_order_summary(call_id: CallId) -> dict:
         db.execute("UPDATE calls SET xsell_offered = 1 WHERE call_id = ?", (call_id,))
         xs = recommend.cross_sell(call["retailer_id"])
         if xs and xs["sku_id"] not in {l["sku_id"] for l in cart["lines"]}:
-            return {"ok": True, "cross_sell_first": xs,
-                    "instruction": "Before reading back, make ONE short, friendly cross-sell suggestion "
-                                   f"for {xs['name']} ({xs['price_inr']:.0f} rupees) with this reason: "
-                                   f"{xs['reason']}. If they accept, ask quantity and add it. Either way, "
-                                   "then call get_order_summary again to read back."}
+            # Return the order AND the offer: if the retailer asked "total?", the agent answers
+            # it first, then makes the one cross-sell (one question).
+            return {"ok": True, "order_so_far": cart["lines"], "total_inr": cart["total_inr"],
+                    "cross_sell_first": xs,
+                    "instruction": "Briefly answer with the order total if they asked; then make ONE short, "
+                                   f"friendly cross-sell suggestion for {xs['name']} ({xs['price_inr']:.0f} "
+                                   f"rupees), reason: {xs['reason']}. If they accept, ask quantity and add it. "
+                                   "Either way, then call get_order_summary again to read back."}
     return _safe(lambda: orders.read_back(call_id))
 
 

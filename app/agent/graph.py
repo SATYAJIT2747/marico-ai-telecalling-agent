@@ -21,7 +21,9 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from .. import db
 from ..config import API_KEYS, LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
+from ..services import orders
 from .intents import detect
+from .verify import NOTED_RX, TOTAL_RX, claims_unsaved, first_question
 from .prompts import build_system_prompt
 from .router import STAGE_TOOLS, stage
 from .tools import ALL_TOOLS
@@ -93,9 +95,6 @@ def invoke_with_failover(models: list, msgs: list, call_id: str, max_wait: float
     raise last
 
 
-# Verifier: the reply claims an action that the tools did not perform this turn.
-NOTED_RX = re.compile(r"नोट|noted|note kar|add kar|added|जोड़ (दिया|दिए|लिया|लिए)", re.I)
-TOTAL_RX = re.compile(r"total|टोटल|कुल", re.I)
 
 
 def recent_turns(messages: list, keep: int = KEEP_TURNS) -> list:
@@ -160,17 +159,28 @@ def build_graph():
                 done = {m.name for m in state["messages"][hi:] if isinstance(m, ToolMessage)}
                 text = resp.content if isinstance(resp.content, str) else str(resp.content)
                 fix = None
-                if NOTED_RX.search(text) and "set_order_item" not in done:
+                missing = claims_unsaved(text, {l["sku_id"] for l in orders.cart(cid)["lines"]})
+                if missing:
+                    fix = (f"CORRECTION: you said {', '.join(missing)} was noted/added, but it is NOT in "
+                           "CURRENT ORDER (the database is the truth). If the retailer asked for it with a "
+                           "clear pack and quantity, call set_order_item for it now; if pack or quantity is "
+                           "unclear, ask. Never claim an item is noted unless set_order_item returned ok.")
+                elif NOTED_RX.search(text) and "set_order_item" not in done:
                     fix = ("CORRECTION: you said items were noted/added but you did NOT call set_order_item, "
                            "so NOTHING was saved. Call set_order_item now for every item and quantity the "
                            "retailer clearly asked for (one call per SKU). If a pack size or quantity is "
                            "unclear, ask instead.")
-                elif TOTAL_RX.search(text) and not done & {"get_order_summary", "set_order_item"}:
+                elif st == "ordering" and TOTAL_RX.search(text) and not done & {"get_order_summary", "set_order_item"}:
                     fix = ("CORRECTION: never calculate or state totals yourself. Call get_order_summary "
                            "and read back from its result.")
                 if fix:
                     log.warning("[%s] verifier rejected reply (%s)", cid, fix[:40])
                     resp = invoke_with_failover(chain, [SystemMessage(prompt + "\n" + fix)] + recent, cid)
+            # One question per turn, enforced: also drops any retailer answer the model invents.
+            if not resp.tool_calls and isinstance(resp.content, str):
+                cut = first_question(resp.content)
+                if cut != resp.content:
+                    resp = resp.model_copy(update={"content": cut})
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call
             log.warning("[%s] all LLMs failed after %.1fs: %s", cid, time.time() - t, str(e)[:120])
             lang = (db.row("""SELECT m.Preferred_Language l FROM calls c JOIN retailer_master m
