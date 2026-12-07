@@ -53,11 +53,25 @@ def stt(audio: bytes, filename: str = "speech.webm", language: str | None = None
         from groq import Groq
         _groq = Groq()
     kw = {"language": WHISPER_LANG.get(language)} if WHISPER_LANG.get(language) else {}
+    # Vocabulary hint ONLY (brand names). No example sentences or numbers: on silence Whisper
+    # tends to "hallucinate" the prompt text back (it produced "10-20 piece." from nothing).
     r = _groq.audio.transcriptions.create(
         file=(filename, audio), model="whisper-large-v3-turbo", temperature=0,
-        prompt="Kirana order call: Parachute, Saffola Gold, Saffola Oats, Livon, Set Wet, Nihar, "
-               "piece, ml, litre, order, haan, nahi, bas itna hi. 15-20 piece, 10 piece.", **kw)
-    return (r.text or "").strip()
+        prompt="Parachute, Saffola, Livon, Set Wet, Nihar", **kw)
+    return clean_transcript(r.text or "")
+
+
+# Typical Whisper hallucinations on silence / noise.
+HALLUCINATIONS = {"thank you", "thanks for watching", "धन्यवाद", "you", "bye", "subtitles by",
+                  "parachute, saffola, livon, set wet, nihar"}
+
+
+def clean_transcript(text: str) -> str:
+    t = text.strip()
+    core = re.sub(r"[\W_]+", " ", t).strip().lower()
+    if len(core) < 2 or core in HALLUCINATIONS:
+        return ""
+    return t
 
 
 async def _synth(text: str, voice: str, path):

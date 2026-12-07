@@ -10,6 +10,7 @@ import threading
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from . import db, planner, voice, workers
+from .services import outcomes
 from .config import DB_PATH, ROOT
 from .session import CallError, send, start_call, transcript
 
@@ -54,6 +55,20 @@ def message(call_id):
         return jsonify(send(call_id, text))
     except CallError as e:
         return jsonify({"error": str(e)}), 400
+
+
+@app.post("/api/calls/<call_id>/hangup")
+def hangup(call_id):
+    """Agent-side hang-up from the UI (e.g. switching retailer). Keeps memory consistent:
+    an order already placed stays ORDER_PLACED, otherwise the call is logged as NO_ORDER."""
+    call = db.row("SELECT ended_at FROM calls WHERE call_id = ?", (call_id,))
+    if not call:
+        return jsonify({"error": "Unknown call"}), 404
+    if not call["ended_at"]:
+        has_order = db.row("SELECT 1 FROM orders WHERE call_id = ?", (call_id,))
+        outcomes.end_call(call_id, "ORDER_PLACED" if has_order else "NO_ORDER",
+                          "Call disconnected before completion." if not has_order else "Order placed.")
+    return jsonify({"ok": True})
 
 
 @app.get("/api/calls/<call_id>/transcript")

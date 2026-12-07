@@ -20,7 +20,12 @@ const QUICK = [
 ];
 
 async function api(path, body) {
-  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  let r;
+  try {
+    r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  } catch (e) {
+    throw new Error("Server not reachable (was it restarted?). Wait a moment and try again; if it persists, run: python -m app.server");
+  }
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
@@ -36,13 +41,43 @@ function renderRetailers() {
         <div class="meta">${r.id} · ${r.city} · ${r.language}<span class="tag">${r.segment}</span></div>
       </div>`).join("");
 }
-$("retailerList").addEventListener("click", (e) => {
+function clearCallView() {
+  $("chat").innerHTML = ""; $("events").innerHTML = "";
+  $("cart").className = "card muted"; $("cart").textContent = "Empty";
+  $("orderJson").className = "card json muted"; $("orderJson").textContent = "—";
+  $("stageBadge").textContent = "idle"; $("stageBadge").className = "badge";
+}
+function setCallButton() {
+  const b = $("callBtn");
+  b.textContent = callId ? "⏹ End call" : "📞 Call";
+  b.classList.toggle("danger", !!callId);
+  b.disabled = callId ? false : !selected;  // End call is always allowed
+}
+// Hang up the live call (retailer switch or End call button). Saved as NO_ORDER on the server.
+async function hangUp() {
+  if (!callId) return;
+  const id = callId;
+  if (typeof stopSpeaking === "function") stopSpeaking();
+  if (typeof recorder !== "undefined" && recorder && recorder.state === "recording") { recorder.onstop = null; recorder.stop(); }
+  callId = null; busy = false;
+  try { await api(`/api/calls/${id}/hangup`, {}); } catch (e) { /* call is closed client-side anyway */ }
+  addMsg("system", "Call ended by you.");
+  setBusy(false); setCallButton(); loadDash();
+}
+
+$("retailerList").addEventListener("click", async (e) => {
   const el = e.target.closest(".ret");
-  if (!el || busy) return;
+  if (!el) return;
+  if (selected && el.dataset.id === selected.id) return;
+  if (callId) {
+    if (!confirm(`End the current call with ${selected.name} and switch?`)) return;
+    await hangUp();
+  }
+  clearCallView();
   selected = retailers.find((r) => r.id === el.dataset.id);
   $("callTitle").textContent = selected.name;
   $("callMeta").textContent = `${selected.id} · ${selected.city} · ${selected.language} · distributor ${selected.distributor} · best time ${selected.window}`;
-  $("callBtn").disabled = false;
+  setCallButton();
   renderRetailers();
 });
 $("search").addEventListener("input", renderRetailers);
@@ -97,7 +132,7 @@ function renderState(s) {
   if (s.order) { $("orderJson").className = "card json"; $("orderJson").textContent = JSON.stringify(s.order, null, 2); }
   if (s.ended) {
     addMsg("system", `Call ended · outcome: ${s.outcome}`);
-    callId = null; setBusy(false); $("callBtn").disabled = !selected; loadDash();
+    callId = null; setBusy(false); setCallButton(); loadDash();
   }
 }
 
@@ -114,17 +149,20 @@ async function loadDash() {
 
 // ---------- actions ----------
 $("callBtn").addEventListener("click", async () => {
+  if (callId) { await hangUp(); return; }   // button acts as "End call" during a call
   if (!selected || busy) return;
-  $("chat").innerHTML = ""; $("events").innerHTML = "";
-  $("orderJson").className = "card json muted"; $("orderJson").textContent = "—";
+  clearCallView();
   addMsg("system", `📞 Calling ${selected.name}…`);
+  const who = selected.id;
   $("callBtn").disabled = true; setBusy(true); typing(true);
   try {
-    const s = await api("/api/calls", { retailer_id: selected.id });
-    callId = s.call_id; typing(false);
-    addMsg("agent", s.reply); setBusy(false); renderState(s); $("msg").focus();
+    const s = await api("/api/calls", { retailer_id: who });
+    typing(false);
+    if (!selected || selected.id !== who) return;  // user switched retailer meanwhile
+    callId = s.call_id;
+    addMsg("agent", s.reply); setBusy(false); renderState(s); setCallButton(); $("msg").focus();
   } catch (e) {
-    typing(false); addMsg("error", e.message); setBusy(false); $("callBtn").disabled = false;
+    typing(false); addMsg("error", e.message); setBusy(false); setCallButton();
   }
 });
 
@@ -132,14 +170,15 @@ async function sendText(text) {
   if (!callId || busy || !text.trim()) return;
   addMsg("retailer", text); $("msg").value = "";
   setBusy(true); typing(true);
-  const t0 = performance.now();
+  const t0 = performance.now(), id = callId;
   try {
-    const s = await api(`/api/calls/${callId}/message`, { text });
+    const s = await api(`/api/calls/${id}/message`, { text });
     typing(false);
+    if (callId !== id) return;  // call was hung up / switched while waiting
     const m = addMsg("agent", s.reply);
     m.title = `${((performance.now() - t0) / 1000).toFixed(1)} s`;
     setBusy(false); renderState(s); if (callId) $("msg").focus();
-  } catch (e) { typing(false); addMsg("error", e.message); setBusy(false); }
+  } catch (e) { typing(false); if (callId === id) { addMsg("error", e.message); setBusy(false); } }
 }
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); sendText($("msg").value); });
 
@@ -291,7 +330,10 @@ async function listen() {
   chunks = [];
   recorder = new MediaRecorder(s);
   recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-  recorder.onstop = transcribe;
+  recorder.onstop = () => {
+    if (loudFrames >= 3) return transcribe();  // real speech (~0.3 s+), not a click or noise
+    $("micBtn").classList.remove("rec"); micStatus("Didn't hear you. Click 🎙 and speak");
+  };
   recorder.start();
   $("micBtn").classList.add("rec"); micStatus("🎙 Listening… speak now (stops when you pause)");
 
@@ -300,13 +342,13 @@ async function listen() {
   const an = ctx.createAnalyser(); an.fftSize = 512;
   ctx.createMediaStreamSource(s).connect(an);
   const buf = new Uint8Array(an.fftSize);
-  let spoke = false, lastLoud = performance.now(); const t0 = performance.now();
+  let spoke = false, loudFrames = 0, lastLoud = performance.now(); const t0 = performance.now();
   clearInterval(vadTimer);
   vadTimer = setInterval(() => {
     an.getByteTimeDomainData(buf);
     let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
     const now = performance.now();
-    if (peak > 12) { spoke = true; lastLoud = now; }
+    if (peak > 18) { loudFrames++; if (loudFrames >= 3) spoke = true; lastLoud = now; }
     const done = (spoke && now - lastLoud > 900) || now - t0 > 15000 || (!spoke && now - t0 > 8000);
     if (done && recorder.state === "recording") { clearInterval(vadTimer); ctx.close(); recorder.stop(); }
     if (recorder.state !== "recording") { clearInterval(vadTimer); ctx.close().catch(() => {}); }

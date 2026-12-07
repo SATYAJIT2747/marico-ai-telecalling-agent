@@ -90,3 +90,5 @@ input:focus { outline: 2px solid var(--brand-soft); border-color: var(--brand); 
 .mic { font-size: 16px; padding: 6px 12px; }
 .mic.rec { background: var(--bad); color: #fff; border-color: var(--bad); animation: pulse 1s infinite; }
 @keyframes pulse { 50% { opacity: .6; } }
+
+button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }

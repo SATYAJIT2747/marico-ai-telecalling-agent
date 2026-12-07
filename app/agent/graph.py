@@ -80,8 +80,18 @@ def build_graph():
                 f"- {h}" for _, h in hints)
         system = SystemMessage(prompt)
         t = time.time()
+        chain = plain if opening else chains[st]
         try:
-            resp = (plain if opening else chains[st]).invoke([system] + state["messages"])
+            try:
+                resp = chain.invoke([system] + state["messages"])
+            except Exception as e:
+                # All models rate-limited: per-minute budgets refill within seconds, so one short
+                # wait + retry beats telling the retailer "line unclear".
+                if "429" not in str(e) and "rate limit" not in str(e).lower():
+                    raise
+                log.warning("[%s] all models rate-limited, retrying in 4s", state["call_id"])
+                time.sleep(4)
+                resp = chain.invoke([system] + state["messages"])
         except Exception as e:  # every model failed: degrade gracefully, never crash a live call
             log.warning("[%s] all LLMs failed after %.1fs: %s", state["call_id"], time.time() - t,
                         str(e)[:120])

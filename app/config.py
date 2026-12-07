@@ -16,8 +16,9 @@ ORDERS_DIR = Path(os.getenv("MARICO_ORDERS_DIR", ROOT / "outputs" / "orders"))
 # Free tiers: Groq = fast but 8k tokens/min per model; Gemini = slower, larger quota.
 MODEL_CHAIN = [m.strip() for m in os.getenv(
     "MODEL_CHAIN",
-    "groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,"
-    "google:gemini-3.5-flash-lite,google:gemini-4-hydrogen,google:gemini-3.5-flash-lite",
+    # each Groq model has its OWN free per-minute token budget -> three Groq models ~ 3x capacity
+    "groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,groq:qwen/qwen3.8-27b,"
+    "google:gemini-3.5-flash-lite,google:gemini-4-hydrogen",
 ).split(",") if m.strip()]
 TEMPERATURE = float(os.getenv("TEMPERATURE", "0.3"))
 LLM_TIMEOUT_S = float(os.getenv("LLM_TIMEOUT_S", "12"))
