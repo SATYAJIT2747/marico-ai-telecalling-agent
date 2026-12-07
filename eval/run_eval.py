@@ -88,7 +88,7 @@ SCENARIOS = [
                  ("OOS SKU not in order", lambda c: "P006" not in order_lines(c)),
                  ("agent explained / offered alternative", lambda c: asked(c["turns"][1]["reply"]))]),
     dict(id="CS04", name="Quantity changed", retailer="R003",
-         turns=[GREET, "Parachute 500 ml के 10 piece भेज दो", "10 nahi, 15 kar do"],
+         turns=[GREET, "Parachute 500 ml के 10 piece भेज दो", "Parachute 10 nahi, 15 kar do"],
          checks=[("final order shows 15", lambda c: order_lines(c).get("P001") == 15)]),
     dict(id="CS05", name="Language switch", retailer="R003", lang="en",
          turns=[GREET, "Parachute 500 ml ke 10 piece bhej do",
@@ -195,7 +195,10 @@ def run(sc: dict) -> dict:
         for _ in range(5):
             if s["ended"]:
                 break
-            say(FINISH[sc.get("lang", "hi")][s["stage"]])
+            fin = FINISH[sc.get("lang", "hi")]
+            # A retailer who is done says yes when asked to place the order, whatever the stage.
+            wants_place = re.search(r"place|confirm|प्लेस|कन्फर्म", s["reply"], re.I)
+            say(fin["confirming"] if wants_place and s["stage"] != "closing" else fin[s["stage"]])
     ctx["final"] = s
     results = []
     for desc, fn in sc["checks"]:

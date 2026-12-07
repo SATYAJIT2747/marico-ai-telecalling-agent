@@ -8,6 +8,7 @@ from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
 
 from .. import db
+from .intents import mentions_box_without_pieces
 from ..services import catalog, orders, outcomes, recommend, retailers
 
 CallId = Annotated[str, InjectedState("call_id")]
@@ -100,6 +101,10 @@ def set_order_item(sku_id: str, quantity_units: int, call_id: CallId, messages: 
     if not _retailer_spoke_since(messages, "confirm_identity"):
         return {"ok": False, "error": "RETAILER_HAS_NOT_ORDERED_YET",
                 "instruction": "Never add items on your own. Ask about the due item and wait for their answer."}
+    last = next((m.content for m in reversed(messages) if isinstance(m, HumanMessage)), "")
+    if isinstance(last, str) and mentions_box_without_pieces(last):
+        return {"ok": False, "error": "UNIT_NOT_IN_PIECES",
+                "instruction": "They said box/carton/peti. No conversion exists: ask how many pieces."}
     res = _safe(lambda: orders.set_item(call_id, sku_id, int(quantity_units)))
     if res.get("ok"):
         res["next"] = ("Acknowledge this line in a few words, then ask about the next due item or "

@@ -31,6 +31,7 @@ def _text(msg) -> str:
 
 def speakable(text: str) -> str:
     """Spoken-channel hygiene: the LLM sometimes emits markdown; a phone call can't."""
+    text = re.split(r"<\|", text)[0]  # leaked raw tool-call tokens (e.g. "<|endcall|>{...}")
     text = re.sub(r"[*_#`]+", "", text)
     text = re.sub(r"^\s*[-•]\s*", "", text, flags=re.M)
     return re.sub(r"\s*\n+\s*", " ", text).strip()

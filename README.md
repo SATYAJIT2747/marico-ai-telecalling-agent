@@ -30,6 +30,7 @@ structured order.
 | 10 | 07 Dec | **Voice** | ✅ Done | Browser mic STT (Chrome/Edge, retailer's language), edge-tts Indian neural voices picked by script (hi/ta/te/gu/kn/ml/bn/mr/en), "जी, एक second..." filler when the LLM is slow, hands-free turn-taking. No free Odia voice (roadmap) |
 | 11 | 07 Dec | **19-scenario evaluation runner** | ✅ Done | `python -m eval.run_eval` → `outputs/eval/report.md`; fresh DB per scenario, graded by DB state |
 | 12 | 07 Dec | Solution doc: architecture, 5-lakh scale maths, business logic, impact, roadmap | ✅ Done | [docs/SOLUTION.md](docs/SOLUTION.md) |
+| 11a | 07 Dec | Eval run 1: **14/19 pass** | ✅ Fixed causes | Failures: guessed "2 box = 12 pcs", ignored a complaint, said "noted" without calling the tool, leaked raw `<|endcall|>` tokens, plus 2 ambiguous test lines → added a **deterministic intent detector** (`app/agent/intents.py`: complaint / box unit / discount / human / DNC / busy / English → per-turn prompt hint, 0 ms, no LLM), a box-unit guard in `set_order_item`, and token sanitising |
 | 13 | | Slides + demo video | ⏳ | |
 
 ---

@@ -20,6 +20,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 
 from .. import db
 from ..config import LLM_TIMEOUT_S, MODEL_CHAIN, PROVIDER_RPM, TEMPERATURE
+from .intents import detect
 from .prompts import build_system_prompt
 from .router import STAGE_TOOLS, stage
 from .tools import ALL_TOOLS
@@ -71,7 +72,13 @@ def build_graph():
         st = stage(state["call_id"])
         # Opening turn (only the call-connected "Hello?" so far): no tools at all, just greet.
         opening = sum(isinstance(m, HumanMessage) for m in state["messages"]) == 1
-        system = SystemMessage(build_system_prompt(state["call_id"], st))
+        prompt = build_system_prompt(state["call_id"], st)
+        last = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+        hints = detect(last.content if last and isinstance(last.content, str) else "") if not opening else []
+        if hints:  # appended LAST so the cacheable prompt prefix is unchanged
+            prompt += "\nTURN HINTS (from the retailer's latest message):\n" + "\n".join(
+                f"- {h}" for _, h in hints)
+        system = SystemMessage(prompt)
         t = time.time()
         try:
             resp = (plain if opening else chains[st]).invoke([system] + state["messages"])
@@ -83,8 +90,8 @@ def build_graph():
                            (state["call_id"],)) or {}).get("l")
             return {"messages": [AIMessage(LINE_UNCLEAR.get(lang, LINE_UNCLEAR["default"]))]}
         model = (resp.response_metadata or {}).get("model_name", "?")
-        log.info("[%s] %-10s LLM %s %.1fs tools=%s", state["call_id"], st, model, time.time() - t,
-                 [tc["name"] for tc in resp.tool_calls or []])
+        log.info("[%s] %-10s LLM %s %.1fs tools=%s intents=%s", state["call_id"], st, model,
+                 time.time() - t, [tc["name"] for tc in resp.tool_calls or []], [n for n, _ in hints])
         return {"messages": [resp]}
 
     g = StateGraph(CallState)
