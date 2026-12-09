@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Solution Presentation – AI GT Telecalling Agent</title>
+<link rel="stylesheet" href="deck.css"></head><body>
+
+<!-- 1. At a glance -->
+<section class="slide dark">
+  <div class="kicker">Marico · General Trade · AI Telecalling</div>
+  <h1 style="font-size:50px;max-width:1080px">An AI agent that calls retailers in <span class="hl">their language</span> and books a <span class="hl">stock-checked order</span></h1>
+  <p class="sub" style="font-size:22px;margin-top:18px">It recommends products from each retailer's purchase history, cross-sells once, reads the order back, and sends structured order JSON to the distributor. It escalates to a human when it should.</p>
+  <div class="stats" style="position:absolute;left:64px;right:64px;top:400px">
+    <div class="stat"><div class="n">30 / 32</div><div class="l">test calls passed: 17/19 brief scenarios + 13/13 surprise scenarios (both remaining fails fixed)</div></div>
+    <div class="stat"><div class="n">10</div><div class="l">Indian languages; voice is picked by script, and the agent mirrors a switch to English</div></div>
+    <div class="stat"><div class="n">₹2 vs ₹15</div><div class="l">estimated cost per call: AI agent vs human telecaller</div></div>
+    <div class="stat"><div class="n">0</div><div class="l">orders placed without a full read-back and an explicit "yes" (enforced in code)</div></div>
+  </div>
+  <div class="foot"><span>Satyajit Priyadarshi · M.Tech, IIIT Hyderabad</span><span>github.com/SATYAJIT2747/marico-ai-telecalling-agent</span></div>
+</section>
+
+<!-- 2. Architecture -->
+<section class="slide">
+  <div class="kicker">Solution architecture</div>
+  <h1>Plan in code, then run one agent thread per call</h1>
+
+  <div class="box soft" style="left:64px;top:160px;width:330px;height:76px"><b>Retailer data · 4 memory layers</b>profile, purchase history, stock, past-call notes</div>
+  <div class="box soft" style="left:450px;top:160px;width:330px;height:76px"><b>Planner (no LLM)</b>priority = urgency + value + follow-up · skips DNC</div>
+  <div class="box soft" style="left:836px;top:160px;width:380px;height:76px"><b>Call queue → parallel workers</b>preferred time slot · atomic claim · retry ≤ 3</div>
+
+  <div class="zone" style="left:48px;top:276px;width:1184px;height:240px"><span class="zl">Live call · one LangGraph thread per call</span></div>
+  <div class="box" style="left:64px;top:302px;width:200px;height:92px"><b>Voice in</b>Whisper speech-to-text, any of 10 languages</div>
+  <div class="box" style="left:302px;top:302px;width:200px;height:92px"><b>Stage router</b>greeting → ordering → confirming → closing</div>
+  <div class="box solid" style="left:540px;top:302px;width:200px;height:92px"><b>LLM agent</b>Groq gpt-oss-120b, Gemini failover</div>
+  <div class="box" style="left:778px;top:302px;width:200px;height:92px"><b>Reply verifier</b>blocks unsaved "noted", wrong totals</div>
+  <div class="box" style="left:1016px;top:302px;width:200px;height:92px"><b>Voice out</b>Indian neural TTS + "जी, एक second" filler</div>
+  <div class="box amb" style="left:540px;top:424px;width:200px;height:78px"><b>12 guarded tools</b>stock · MOQ · cart · cross-sell · order</div>
+
+  <div class="box soft" style="left:302px;top:572px;width:200px;height:72px"><b>Versioned cart in DB</b>never in LLM memory</div>
+  <div class="box solid" style="left:540px;top:572px;width:200px;height:72px"><b>Order JSON</b>→ distributor</div>
+  <div class="box soft" style="left:778px;top:572px;width:200px;height:72px"><b>Escalations</b>callback · human · DNC</div>
+  <div class="box soft" style="left:1016px;top:572px;width:200px;height:72px"><b>Call notes</b>memory for next call</div>
+
+  <svg class="arrows" viewBox="0 0 1280 720">
+    <defs><marker id="ah" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0F6E66"/></marker></defs>
+    <g stroke="#0F6E66" stroke-width="2.5" fill="none" marker-end="url(#ah)">
+      <line x1="394" y1="198" x2="446" y2="198"/>
+      <line x1="780" y1="198" x2="832" y2="198"/>
+      <line x1="1026" y1="236" x2="1026" y2="272"/>
+      <line x1="264" y1="348" x2="298" y2="348"/>
+      <line x1="502" y1="348" x2="536" y2="348"/>
+      <line x1="740" y1="348" x2="774" y2="348"/>
+      <line x1="978" y1="348" x2="1012" y2="348"/>
+      <line x1="625" y1="394" x2="625" y2="420"/>
+      <line x1="655" y1="424" x2="655" y2="398"/>
+      <line x1="640" y1="502" x2="640" y2="568"/>
+      <line x1="540" y1="463" x2="402" y2="568"/>
+      <polyline points="640,540 878,540 878,568"/>
+      <polyline points="878,540 1116,540 1116,568"/>
+    </g>
+  </svg>
+  <div class="foot"><span>The LLM talks; code decides. A hallucination can produce a bad sentence, never a bad order.</span><span>2 / 5</span></div>
+</section>
+
+<!-- 3. Business logic -->
+<section class="slide">
+  <div class="kicker">Business logic</div>
+  <h1>The LLM talks, <span style="color:#0F6E66">code decides</span>: every rule that money depends on is enforced in code</h1>
+  <div class="grid" style="grid-template-columns:repeat(3,1fr);margin-top:30px">
+    <div class="card"><h3><span class="dot">1</span>Who and when to call</h3><p>priority = 0.5 × urgency + 0.3 × outlet value + 0.2 × follow-up. Skips DNC and outlets that are not yet due. Calls in the retailer's preferred window.</p></div>
+    <div class="card"><h3><span class="dot">2</span>What and how much</h3><p>Most-overdue SKUs first; out-of-stock SKUs are never offered. Says "last time you took 12" and asks. The quantity must come from the retailer.</p></div>
+    <div class="card"><h3><span class="dot">3</span>Cross-sell once</h3><p>Exactly one offer, after "that's all" and before the read-back. Uses the retailer's cross-sell opportunity, or the top seller among similar outlets.</p></div>
+    <div class="card"><h3><span class="dot a">4</span>Order integrity</h3><p>Stock and MOQ caps. Every change bumps the cart version. <b>place_order</b> works only after the latest cart is read back and the retailer says yes.</p></div>
+    <div class="card"><h3><span class="dot a">5</span>Escalate, don't push</h3><p>Asks for a human → hands over. Complaint → ticket. Discount or credit → sales rep, no promises. Busy → callback. "Don't call" → DNC.</p></div>
+    <div class="card"><h3><span class="dot a">6</span>Trust and privacy</h3><p>Identity gate: no history is shared with a wrong person. The agent says it is an AI if asked. The call always closes with a logged outcome.</p></div>
+  </div>
+  <div class="foot"><span>Tested with 19 brief scenarios and 13 surprise scenarios, each graded on the database state rather than on the agent's words</span><span>3 / 5</span></div>
+</section>
+
+<!-- 4. Tech stack -->
+<section class="slide">
+  <div class="kicker">Technology stack</div>
+  <h1>Built on free tiers today; each layer swaps cleanly for production</h1>
+  <table class="t" style="margin-top:26px">
+    <tr><th style="width:210px">Layer</th><th>Prototype (working now)</th><th>Production (5 lakh / day)</th></tr>
+    <tr><td>Agent</td><td>Python · LangGraph StateGraph (agent ⇄ tools), checkpointer per call</td><td>Same graph, with a Redis/Postgres checkpointer so a call survives a pod restart</td></tr>
+    <tr><td>LLM</td><td>Groq gpt-oss-120b → 20b → Gemini Flash-Lite failover, multi-key rotation</td><td>LLM gateway; a small fine-tuned model with prefix caching; a large model only as fallback</td></tr>
+    <tr><td>Speech</td><td>Whisper speech-to-text · edge-tts Indian neural voices picked by script</td><td>Streaming Indic speech-to-text and text-to-speech (e.g. Sarvam, AI4Bharat) on telephony audio</td></tr>
+    <tr><td>Data</td><td>SQLite: retailers, history, stock, versioned cart, orders, memory</td><td>Postgres (orders, memory) and Redis (live call state, rate limits)</td></tr>
+    <tr><td>Scheduling</td><td>Planner · SQLite queue · parallel worker threads</td><td>Nightly batch scoring · Kafka/SQS queue · autoscaled stateless Kubernetes pods</td></tr>
+    <tr><td>App</td><td>Flask JSON API · HTML/CSS/JS console (live call + campaign view)</td><td>Same API behind telephony, plus an ops dashboard</td></tr>
+    <tr><td>Quality</td><td>32-scenario evaluation, graded by database state</td><td>Same suite run on every prompt or model change, plus human QA on a 5% sample of calls</td></tr>
+  </table>
+  <div class="foot"><span>Latency target: under 1.5 s to first audio (end of speech 300 ms · STT 200 ms · LLM 400 ms · TTS 200 ms)</span><span>4 / 5</span></div>
+</section>
+
+<!-- 5. Integrations -->
+<section class="slide">
+  <div class="kicker">Key integrations</div>
+  <h1>Plugs into the systems Marico and its distributors already run</h1>
+
+  <div class="box" style="left:64px;top:168px;width:220px;height:100px"><b>Telephony</b>Exotel / SIP trunk, media streamed over WebSocket</div>
+  <div class="box" style="left:304px;top:168px;width:220px;height:100px"><b>Retailer master / CRM</b>profile, language, time window, DNC</div>
+  <div class="box" style="left:544px;top:168px;width:220px;height:100px"><b>Sales history</b>reorder cycle, quantities, cross-sell targets</div>
+  <div class="box solid" style="left:184px;top:330px;width:460px;height:84px"><b style="font-size:22px">AI telecalling agent</b>guarded tools are the only way in or out</div>
+  <div class="box amb" style="left:64px;top:478px;width:220px;height:110px"><b>Distributor inventory</b>live stock check, reserved when the order is confirmed</div>
+  <div class="box amb" style="left:304px;top:478px;width:220px;height:110px"><b>Distributor DMS / ERP</b>confirmed order pushed as JSON</div>
+  <div class="box" style="left:544px;top:478px;width:220px;height:110px"><b>Human sales desk</b>warm transfer, callbacks, complaint tickets</div>
+
+  <svg class="arrows" viewBox="0 0 1280 720">
+    <defs><marker id="ah2" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0F6E66"/></marker></defs>
+    <g stroke="#0F6E66" stroke-width="2.5" fill="none" marker-end="url(#ah2)">
+      <line x1="174" y1="268" x2="260" y2="326"/>
+      <line x1="414" y1="268" x2="414" y2="326"/>
+      <line x1="654" y1="268" x2="568" y2="326"/>
+      <line x1="260" y1="414" x2="174" y2="474"/>
+      <line x1="414" y1="414" x2="414" y2="474"/>
+      <line x1="568" y1="414" x2="654" y2="474"/>
+    </g>
+  </svg>
+
+  <div style="position:absolute;left:830px;top:168px;width:386px">
+    <div class="card" style="margin-bottom:16px"><h3>Every call also returns</h3>
+      <ul><li>a structured outcome: order, callback, escalation, DNC or no order</li><li>objections and competitor mentions, fed into a weekly market-insight report</li><li>out-of-stock demand, sent to distributors as a replenishment signal</li></ul></div>
+    <div class="card"><h3>Business impact (to validate in the pilot)</h3>
+      <ul><li>Every due outlet is called on its reorder cycle, including the long tail</li><li>+1 line per order; +3–5% value from cross-sell</li><li>Human reps move to high-value and escalated accounts</li></ul></div>
+  </div>
+  <div class="foot"><span>Code, evaluation reports and run guide: github.com/SATYAJIT2747/marico-ai-telecalling-agent</span><span>5 / 5</span></div>
+</section>
+
+</body></html>

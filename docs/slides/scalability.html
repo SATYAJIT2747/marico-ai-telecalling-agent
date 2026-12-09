@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Scalability Approach – AI GT Telecalling Agent</title>
+<link rel="stylesheet" href="deck.css">
+<style>
+  .bars { position:absolute; left:64px; top:200px; width:560px; height:420px; }
+  .bar-row { display:flex; align-items:center; margin-bottom:22px; }
+  .bar-row .lab { width:110px; font-size:17px; font-weight:700; }
+  .bar-row .track { flex:1; height:46px; position:relative; }
+  .bar-row .fill { height:46px; border-radius:0 8px 8px 0; background:#9CC7C0; }
+  .bar-row .fill.peak { background:var(--amber); }
+  .bar-row .val { position:absolute; top:11px; font-size:18px; font-weight:700; }
+  .phase { position:absolute; top:176px; width:360px; height:250px; border-radius:14px; background:var(--tint); padding:20px 22px; }
+  .phase .tag { font-size:14px; font-weight:700; letter-spacing:1px; text-transform:uppercase; color:var(--teal); }
+  .phase h3 { font-family:Cambria,Georgia,serif; font-size:26px; margin:4px 0 10px; }
+  .phase li { font-size:16px; line-height:1.38; margin-bottom:4px; }
+  .phase ul { padding-left:20px; }
+  .gate { position:absolute; top:278px; width:46px; height:46px; border-radius:50%; background:var(--amber); color:var(--ink); font-weight:700; font-size:22px; display:flex; align-items:center; justify-content:center; }
+</style></head><body>
+
+<!-- 1. Capacity maths -->
+<section class="slide">
+  <div class="kicker">Scalability · 1 of 3 · Sizing</div>
+  <h1>5 lakh calls a day means about 3,000 live calls at the peak</h1>
+  <p class="sub">40% of retailers prefer to be called between 5 and 7 pm, so the evening sets the capacity we need, not the daily average.</p>
+
+  <div class="bars">
+    <div style="font-size:15px;color:var(--muted);margin-bottom:14px;font-weight:700">PREFERRED CALL WINDOW (share of retailers, case data)</div>
+    <div class="bar-row"><span class="lab">10–12</span><div class="track"><div class="fill" style="width:30%"></div><span class="val" style="left:calc(30% + 10px)">12%</span></div></div>
+    <div class="bar-row"><span class="lab">12–14</span><div class="track"><div class="fill" style="width:72.5%"></div><span class="val" style="left:calc(72.5% + 10px)">29%</span></div></div>
+    <div class="bar-row"><span class="lab">15–17</span><div class="track"><div class="fill" style="width:47.5%"></div><span class="val" style="left:calc(47.5% + 10px)">19%</span></div></div>
+    <div class="bar-row"><span class="lab">17–19</span><div class="track"><div class="fill peak" style="width:100%"></div></div></div>
+    <div style="margin:-12px 0 0 110px;font-size:18px;font-weight:700;color:#8A5300">40% → about 4,200 calls at once if left unmanaged</div>
+    <div style="margin-top:18px;font-size:16px;line-height:1.4;color:var(--ink)"><b>Lever:</b> the planner moves flexible, low-risk outlets into 15–17 or calls them before their window. This flattens the peak to about <b>3,000 lines</b>, cutting telephony and GPU capacity by about 30%.</div>
+  </div>
+
+  <div style="position:absolute;left:690px;top:200px;width:526px;display:grid;grid-template-columns:1fr 1fr;gap:18px">
+    <div class="stat"><div class="n">5,00,000</div><div class="l">calls a day · about 2.5 min and 8 turns each · 9 calling hours</div></div>
+    <div class="stat"><div class="n">≈ 2,300</div><div class="l">concurrent calls on a flat average</div></div>
+    <div class="stat"><div class="n">6 M</div><div class="l">LLM requests a day · peak about 550 requests/s</div></div>
+    <div class="stat"><div class="n">≈ ₹2</div><div class="l">per AI call (telephony ₹1.25 · speech ₹0.40 · LLM ₹0.15–0.30) vs ≈ ₹15 for a human telecaller</div></div>
+  </div>
+  <div class="foot"><span>Concurrency = calls × 150 s ÷ seconds in the window · cost figures are assumptions to validate in the pilot</span><span>1 / 3</span></div>
+</section>
+
+<!-- 2. Production architecture -->
+<section class="slide">
+  <div class="kicker">Scalability · 2 of 3 · Architecture</div>
+  <h1>Stateless voice workers scale out horizontally</h1>
+
+  <div class="box soft" style="left:64px;top:168px;width:206px;height:96px"><b>Nightly scoring</b>Spark/BigQuery ranks all 5 lakh outlets</div>
+  <div class="box soft" style="left:300px;top:168px;width:206px;height:96px"><b>Kafka / SQS</b>partitioned by region + time slot</div>
+  <div class="box soft" style="left:536px;top:168px;width:206px;height:96px"><b>Dialer</b>time window · DNC · TRAI hours · retry backoff</div>
+  <div class="box soft" style="left:772px;top:168px;width:206px;height:96px"><b>Telephony</b>SIP trunk / Exotel, audio streamed to workers</div>
+  <div class="box solid" style="left:1010px;top:168px;width:206px;height:96px"><b>Voice workers</b>Kubernetes pods, autoscaled on live calls</div>
+
+  <div class="box" style="left:64px;top:330px;width:206px;height:92px"><b>LLM gateway</b>routing, fallbacks, rate limits, prefix cache</div>
+  <div class="box" style="left:300px;top:330px;width:206px;height:92px"><b>Redis</b>live call state, cart, shared rate limiter</div>
+  <div class="box" style="left:536px;top:330px;width:206px;height:92px"><b>Postgres</b>orders, retailers, memory (row-level locking)</div>
+  <div class="box amb" style="left:772px;top:330px;width:206px;height:92px"><b>Inventory API</b>stock reserved on confirm, so it is never double-sold</div>
+  <div class="box" style="left:1010px;top:330px;width:206px;height:92px"><b>Human desk + QA</b>warm transfer · transcripts · 5% review</div>
+
+  <svg class="arrows" viewBox="0 0 1280 720">
+    <defs><marker id="ah3" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0F6E66"/></marker></defs>
+    <g stroke="#0F6E66" stroke-width="2.5" fill="none" marker-end="url(#ah3)">
+      <line x1="270" y1="216" x2="296" y2="216"/>
+      <line x1="506" y1="216" x2="532" y2="216"/>
+      <line x1="742" y1="216" x2="768" y2="216"/>
+      <line x1="978" y1="216" x2="1006" y2="216"/>
+      <polyline points="1113,264 1113,296 167,296 167,326"/>
+      <line x1="403" y1="296" x2="403" y2="326"/>
+      <line x1="639" y1="296" x2="639" y2="326"/>
+      <line x1="875" y1="296" x2="875" y2="326"/>
+      <line x1="1113" y1="296" x2="1113" y2="326"/>
+    </g>
+  </svg>
+
+  <table class="t" style="position:absolute;left:64px;top:458px;width:1152px">
+    <tr><th style="width:230px">Prototype → production</th><th>Why it changes</th></tr>
+    <tr><td>SQLite → Postgres + Redis</td><td>About 2,000 writes/s at the peak; row-level locks instead of one file lock</td></tr>
+    <tr><td>Thread pool → Kubernetes pods</td><td>Horizontal scale; a crashed call resumes from the checkpointer</td></tr>
+    <tr><td>Free LLMs → small tuned model</td><td>Cost and latency at 6 M requests a day; a large model only for hard turns</td></tr>
+  </table>
+  <div class="foot"><span>The agent graph, guarded tools and business rules stay the same; only infrastructure is swapped</span><span>2 / 3</span></div>
+</section>
+
+<!-- 3. Rollout -->
+<section class="slide">
+  <div class="kicker">Scalability · 3 of 3 · Rollout</div>
+  <h1>Pilot → region → national, gated on results</h1>
+
+  <div class="phase" style="left:64px"><div class="tag">Phase 1 · 6 weeks</div><h3>Pilot</h3>
+    <ul><li>1 distributor, about 500 outlets</li><li>Hindi + 1 regional language</li><li>Live order push to the DMS</li><li>A/B test against human reps</li><li>Human QA on every escalation</li></ul></div>
+  <div class="gate" style="left:432px">✓</div>
+  <div class="phase" style="left:460px"><div class="tag">Phase 2 · 1–2 states</div><h3>Region</h3>
+    <ul><li>Kafka + Kubernetes voice workers</li><li>Inventory reservation API</li><li>Small model fine-tuned on pilot transcripts</li><li>Top 4–5 languages of the region</li><li>Warm transfer to the human desk</li></ul></div>
+  <div class="gate" style="left:828px">✓</div>
+  <div class="phase" style="left:856px"><div class="tag">Phase 3 · All India</div><h3>National · 5 lakh/day</h3>
+    <ul><li>All 10+ languages, including Odia and Assamese voices</li><li>Learns the best call time per outlet</li><li>Scheme-aware offers from an approved table</li><li>WhatsApp order confirmation</li></ul></div>
+
+  <div class="card" style="position:absolute;left:64px;top:456px;width:560px;height:150px">
+    <h3><span class="dot a">✓</span>Gate to the next phase</h3>
+    <p>Order accuracy 100% (no SKU or quantity disputes) · orders per 100 dials at least the human baseline · escalation rate and complaint rate stable · cost per order trending to ₹2–3</p></div>
+  <div class="card" style="position:absolute;left:656px;top:456px;width:560px;height:150px">
+    <h3><span class="dot">अ</span>Languages and geographies</h3>
+    <p>Only 30% of retailers speak Hindi. Language comes from the retailer master and the voice is picked by script; the agent follows a mid-call switch. Calls follow each region's time windows, DNC rules and TRAI calling hours.</p></div>
+  <div class="foot"><span>The evaluation suite (32 scenarios) runs as a regression gate on every prompt or model change in every phase</span><span>3 / 3</span></div>
+</section>
+
+</body></html>
